@@ -58,6 +58,13 @@ A local Profile can provide `download_mbps` and optional `upload_mbps` per Relay
 
 Capacity hints are scheduling information, not MPX flow-control credit.
 
+### v1.1.7: one policy at every Stream count
+
+v1.1.6 switched to the older flight and cost-deferral policy at 64 or more
+concurrent Streams. v1.1.7 removes that switch: adaptive flight, work-conserving
+path choice and the bounded first-DATA lane apply at any Stream count. The
+shared first-DATA token budget still bounds synchronized starts.
+
 ### v1.1.5: control-frame routing around a blocked Carrier writer
 
 Weighted tracks when a Carrier's existing encrypted TCP write has been blocked

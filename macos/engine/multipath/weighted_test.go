@@ -204,32 +204,7 @@ func TestWeightedUploadAutoUsesLearnedFlight(t *testing.T) {
 	if got := s.pathLocked(time.Now()); got != c {
 		t.Fatal("upload-auto weighted path became unusable")
 	}
-	if weightedFlightBudget(c, 0) != c.flightBudget() {
+	if weightedAdaptiveFlightBudget(c, 0, time.Now()) != c.flightBudget() {
 		t.Fatal("upload-auto did not preserve learned flight")
-	}
-}
-
-func TestWeightedFeedbackRTTTracksLoadWithinLegacyBound(t *testing.T) {
-	c := schedulerPath(1)
-	c.minRTT = 30 * time.Millisecond
-	c.rtt = 80 * time.Millisecond
-	rate := configuredRateBPS(94)
-	want := int(rate*(1.25*(80*time.Millisecond).Seconds()+.015)) + 2*MaxPayload
-	want = min(maxPathBudget, max(initialPathBudget, want))
-	if got := weightedFlightBudget(c, rate); got != want {
-		t.Fatalf("weighted feedback flight=%d want=%d", got, want)
-	}
-}
-
-func TestWeightedFeedbackRTTIsCappedAtFourTimesBase(t *testing.T) {
-	c := schedulerPath(1)
-	c.minRTT = 30 * time.Millisecond
-	c.rtt = 500 * time.Millisecond
-	rate := configuredRateBPS(94)
-	// Legacy 0.10.x behavior caps feedback at 4 * base RTT = 120 ms.
-	want := int(rate*(1.25*(120*time.Millisecond).Seconds()+.015)) + 2*MaxPayload
-	want = min(maxPathBudget, max(initialPathBudget, want))
-	if got := weightedFlightBudget(c, rate); got != want {
-		t.Fatalf("weighted capped flight=%d want=%d", got, want)
 	}
 }

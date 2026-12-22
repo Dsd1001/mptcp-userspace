@@ -538,7 +538,12 @@ func Bridge(ctx context.Context, a, b HalfConn, idle time.Duration) {
 	copyOne := func(dst, src HalfConn) {
 		_, err := io.CopyBuffer(timedWriter{dst: dst, last: &last}, src, make([]byte, MaxPayload))
 		if err == nil {
-			err = dst.CloseWrite()
+			// Stream.CloseWrite waits for queued DATA to drain. The deadline of
+			// the last Write must not truncate a slow Stream that is still
+			// progressing; streamStallTimeout and ctx bound a dead one.
+			if err = dst.SetWriteDeadline(time.Time{}); err == nil {
+				err = dst.CloseWrite()
+			}
 		}
 		done <- err
 	}

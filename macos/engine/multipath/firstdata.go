@@ -29,8 +29,7 @@ func (s *Session) initFirstDataTokensLocked() {
 }
 
 func (s *Session) firstDataCandidateLocked() (*dataReadyQueue, int) {
-	if s.scheduler.configured != SchedulerWeighted ||
-		s.weightedHerdGuardLocked() || s.fastReady.Len() == 0 {
+	if s.scheduler.configured != SchedulerWeighted || s.fastReady.Len() == 0 {
 		return nil, 0
 	}
 	s.initFirstDataTokensLocked()
@@ -71,8 +70,7 @@ func (s *Session) firstDataOnReceiptLocked(p *outbound) {
 // DATA-class fairness rule. A saturated normal flight must not stop an
 // eligible short request or response from claiming its bounded bypass slot.
 func (s *Session) firstDataCarrierLocked(p *outbound, now time.Time) *carrier {
-	if s.scheduler.configured != SchedulerWeighted ||
-		s.weightedHerdGuardLocked() || p == nil || p.f.kind != kindData ||
+	if s.scheduler.configured != SchedulerWeighted || p == nil || p.f.kind != kindData ||
 		p.f.offset != 0 || p.generation != 0 {
 		return nil
 	}

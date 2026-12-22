@@ -227,7 +227,6 @@ type Session struct {
 	receiveGrowth                                    int
 	dataPendingFrames, controlPendingFrames          int
 	dataPendingBytes, controlPendingBytes            int
-	weightedHerdGuard                                bool
 	windowBlockedWriters                             int
 	pendingWaiters, creditWaiters, writerTurnWaiters int
 	bootstrapWriters                                 int
@@ -1043,6 +1042,9 @@ func (s *Session) ackLocked(c *carrier, f frame) error {
 			s.firstDataOnReceiptLocked(p)
 		}
 	}
+	if st != nil {
+		st.txProgressAt = time.Now()
+	}
 	kind := p.f.kind
 	s.markSettledLocked(p.f.id)
 	s.removePendingLocked(p)
@@ -1341,7 +1343,6 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 	// Independent of per-Carrier budgets: never allow the sum of all
 	// configured Weighted flights to grow beyond a bounded Session envelope.
 	// The 48 MiB cap still accommodates six 300ms-one-way paths at 92Mbps.
-	herdGuard := s.weightedHerdGuardLocked()
 	if s.scheduler.configured == SchedulerWeighted {
 		totalFlight := 0
 		for _, path := range s.paths {
@@ -1396,11 +1397,7 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 		// budget. Filling a slow carrier's OS send buffer creates avoidable HOL.
 		budget := c.flightBudget()
 		if s.scheduler.configured == SchedulerWeighted && c.configuredRateBPS > 0 {
-			if herdGuard {
-				budget = weightedFlightBudget(c, c.configuredRateBPS)
-			} else {
-				budget = weightedAdaptiveFlightBudget(c, c.configuredRateBPS, now)
-			}
+			budget = weightedAdaptiveFlightBudget(c, c.configuredRateBPS, now)
 		}
 		if c.outstanding >= budget {
 			c.budgetLimited = true
@@ -1415,7 +1412,7 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 		}
 		// A blocked Socket writer is not an available DATA path even when
 		// the application queue has spare slots. Control routing is unchanged.
-		if s.scheduler.configured == SchedulerWeighted && !herdGuard && s.controlWriterStalled(c, now) {
+		if s.scheduler.configured == SchedulerWeighted && s.controlWriterStalled(c, now) {
 			writerStallBlocked++
 			continue
 		}
@@ -1427,7 +1424,7 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 	// Weighted DATA selection is work-conserving: only paths able to send
 	// DATA participate in cost ordering. Preserve legacy deferral semantics
 	// for the other scheduler modes.
-	if (s.scheduler.configured != SchedulerWeighted || herdGuard) && best != nil && bestScore > earliest+.025 {
+	if s.scheduler.configured != SchedulerWeighted && best != nil && bestScore > earliest+.025 {
 		s.pathSelection.CostDeferral++
 		return nil
 	}
@@ -1455,6 +1452,19 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 	return nil
 }
 
+const (
+	streamStallTimeout   = 30 * time.Second
+	maxRetransmitTimeout = 20 * time.Second
+)
+
+// retransmitTimeout doubles after every repeated attempt. Without backoff, a
+// path whose real delay exceeds the first timeout is refilled with duplicates
+// of data it is still delivering.
+func retransmitTimeout(rtt time.Duration, attempts int) time.Duration {
+	rto := max(500*time.Millisecond, 4*rtt)
+	return min(maxRetransmitTimeout, rto<<min(max(attempts-1, 0), 5))
+}
+
 func (s *Session) sweepLocked(now time.Time) {
 	if now.Sub(s.lastSweep) < 50*time.Millisecond {
 		return
@@ -1467,17 +1477,19 @@ func (s *Session) sweepLocked(now time.Time) {
 		if (p.f.kind == kindResetStream || p.f.kind == kindStopReceiving || p.f.kind == kindFinalConsumed) && now.Sub(p.created) > 30*time.Second {
 			p.created = now
 		}
-		if now.Sub(p.created) > 30*time.Second {
-			if st := s.streams[p.f.stream]; st != nil {
+		// Age alone is not failure: a slow Stream may legitimately hold DATA
+		// queued for longer than this. Reset only when none of the Stream's
+		// Transmissions has been confirmed for the whole interval. An allocated
+		// reliable Transmission is never dropped here, even after a reset;
+		// forgetting it would turn its late ACK into a fatal Session error.
+		if now.Sub(p.created) > streamStallTimeout {
+			if st := s.streams[p.f.stream]; st != nil && now.Sub(st.txProgressAt) > streamStallTimeout {
 				s.resetLocked(st, mpx4ErrInternal, true)
-			} else {
-				s.removePendingLocked(p)
 			}
-			continue
 		}
 		if p.path != nil && !p.sentAt.IsZero() {
 			c := p.path
-			rto := max(500*time.Millisecond, 4*c.rtt)
+			rto := retransmitTimeout(c.rtt, p.attempts)
 			if now.Sub(p.sentAt) > rto {
 				c.releaseFlight(p)
 				if p.f.kind == kindData {
@@ -1597,13 +1609,9 @@ func (s *Session) Snapshot() Stats {
 		measured, validSamples := schedulerMeasuredRate(c)
 		budget := c.flightBudget()
 		if s.scheduler.configured == SchedulerWeighted && c.configuredRateBPS > 0 {
-			if s.weightedHerdGuard {
-				budget = weightedFlightBudget(c, c.configuredRateBPS)
-			} else {
-				budget = c.weightedAdaptiveBudget
-				if budget <= 0 {
-					budget = weightedAdaptiveTargetBudget(c, c.configuredRateBPS, now)
-				}
+			budget = c.weightedAdaptiveBudget
+			if budget <= 0 {
+				budget = weightedAdaptiveTargetBudget(c, c.configuredRateBPS, now)
 			}
 		}
 		out.PathStats = append(out.PathStats, PathStats{MeasuredDeliveryBPS: measured, ValidDeliverySamples: validSamples, Role: c.scheduler.role, RoleReason: c.scheduler.lastRoleReason, DeliverySamples: c.deliverySamples, SchedulerProbeCount: c.scheduler.probeCount, SchedulerProbeBytes: c.scheduler.probeBytes, SchedulerProbeDebtPeak: c.scheduler.probeDebtPeak, SchedulerDataACKs: c.scheduler.dataACKs, ID: int(c.id), Address: c.address, Connected: c.active, Sent: c.sent, Received: c.received, RTTMS: float64(c.rtt) / float64(time.Millisecond), GoodputBPS: c.goodput, ConfiguredRateBPS: c.configuredRateBPS, Outstanding: c.outstanding, Queue: c.queued, Errors: c.errors, LastError: c.lastError, Budget: budget, DialAttempts: c.dialAttempts, Connections: c.connects, ConnectedAt: c.connectedAt, DisconnectedAt: c.disconnectedAt, ControlOutstanding: c.controlOutstanding, ControlQueue: c.controlQueued + 64*len(c.control)})

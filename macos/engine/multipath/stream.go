@@ -55,6 +55,7 @@ type Stream struct {
 	warmTarget                                   int
 	readRateBPS                                  float64
 	createdAt, lastActivity                      time.Time
+	txProgressAt                                 time.Time // last confirmation of any reliable Transmission
 	readSampleAt, lastRead, warmAt               time.Time
 	writeFIN, finACK                             bool
 	rxRead, rxContiguous, rxHigh                 uint64

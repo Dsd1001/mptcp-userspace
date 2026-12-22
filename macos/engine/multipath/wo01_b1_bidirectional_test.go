@@ -39,20 +39,3 @@ func TestWO01B1ClientAutoUploadUsesLegacyFairPath(t *testing.T) {
 		t.Fatalf("client optional upload budget should use normal DATA: prio=%d fair=%d charged=%v", len(c.priorityDATA), len(c.queue), p.firstDataTokenCharged)
 	}
 }
-
-func TestWO01B1Client150HerdNeverGetsFastPath(t *testing.T) {
-	s, c := wo01B1Session()
-	s.server = false
-	for i := 0; i < 150; i++ {
-		id := uint64(1 + 2*i)
-		s.streams[id] = &Stream{s: s, id: id}
-	}
-	p := s.queueLocked(frame{kind: kindData, stream: 1, data: []byte{1}})
-	if p == nil {
-		t.Fatal("queue failed")
-	}
-	s.dispatchLocked(time.Now())
-	if len(c.priorityDATA) != 0 || s.firstDataPromoted != 0 || !s.weightedHerdGuard {
-		t.Fatalf("150 client OPEN storm escaped herd guard: prio=%d promoted=%d guard=%v", len(c.priorityDATA), s.firstDataPromoted, s.weightedHerdGuard)
-	}
-}
