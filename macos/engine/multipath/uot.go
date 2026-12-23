@@ -61,19 +61,20 @@ type clientUOTFlow struct {
 // Carriers. A failed association discards pending datagrams; none is replayed
 // into a replacement Stream or Session.
 type UOTClient struct {
-	session                 *Session
-	route                   string
-	ctx                     context.Context
-	cancel                  context.CancelFunc
-	listener                *net.UDPConn
-	mu                      sync.Mutex
-	flows                   map[netip.AddrPort]*clientUOTFlow
-	queuedBytes             int
-	sent, received, dropped uint64
-	err                     error
-	wg                      sync.WaitGroup
-	stopOnce                sync.Once
-	done                    chan struct{}
+	session                  *Session
+	route                    string
+	ctx                      context.Context
+	cancel                   context.CancelFunc
+	listener                 *net.UDPConn
+	mu                       sync.Mutex
+	flows                    map[netip.AddrPort]*clientUOTFlow
+	queuedBytes              int
+	sent, received, dropped  uint64
+	sentBytes, receivedBytes uint64
+	err                      error
+	wg                       sync.WaitGroup
+	stopOnce                 sync.Once
+	done                     chan struct{}
 }
 
 func StartClientUOT(s *Session, listen string) (*UOTClient, error) {
@@ -120,7 +121,7 @@ func (u *UOTClient) Snapshot() UDPStats {
 	defer u.mu.Unlock()
 	// Carrier bytes belong to the shared TCP/UoT Session and are intentionally
 	// absent here. These counters count only complete UoT application payloads.
-	return UDPStats{Paths: paths, Connections: len(u.flows), Sent: u.sent, Received: u.received, Dropped: u.dropped}
+	return UDPStats{Paths: paths, Connections: len(u.flows), Sent: u.sent, Received: u.received, SentBytes: u.sentBytes, ReceivedBytes: u.receivedBytes, Dropped: u.dropped}
 }
 
 func (u *UOTClient) readLocal() {
@@ -217,6 +218,7 @@ func (u *UOTClient) runFlow(flow *clientUOTFlow) {
 				u.dropped++
 			} else {
 				u.received++
+				u.receivedBytes += uint64(len(packet))
 			}
 			u.mu.Unlock()
 		}
@@ -235,6 +237,7 @@ func (u *UOTClient) runFlow(flow *clientUOTFlow) {
 				u.dropped++
 			} else {
 				u.sent++
+				u.sentBytes += uint64(len(packet))
 			}
 			u.mu.Unlock()
 			if err != nil {

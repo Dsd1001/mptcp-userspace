@@ -187,6 +187,15 @@ func TestTunnelCustomTargets(t *testing.T) {
 	if n, err := c.Read(b); err != nil || string(b[:n]) != "ping" {
 		t.Fatalf("UDP: %q %v", b[:n], err)
 	}
+	for range 50 { // the counter follows the write
+		if u.Snapshot().ReceivedBytes != 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if st := u.Snapshot(); st.SentBytes != 4 || st.ReceivedBytes != 4 {
+		t.Fatalf("UDP bytes: %+v", st)
+	}
 	if got := srv.CustomSnapshot(); got.Opened != 3 || got.Failed != 1 || got.Uploaded != 15 {
 		t.Fatalf("stats %+v", got)
 	}

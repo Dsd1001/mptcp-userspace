@@ -92,6 +92,8 @@ type UDPStats struct {
 	Connections   int         `json:"connections"`
 	Sent          uint64      `json:"sent"`
 	Received      uint64      `json:"received"`
+	SentBytes     uint64      `json:"sent_bytes,omitempty"` // UoT only
+	ReceivedBytes uint64      `json:"received_bytes,omitempty"`
 	Dropped       uint64      `json:"dropped"`
 	AssemblyBytes int         `json:"assembly_bytes"`
 	Assemblies    int         `json:"assemblies"`

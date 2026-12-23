@@ -73,8 +73,8 @@ func (e *tunnelEntry) status() EntryStatus {
 	if e.udp != nil {
 		u := e.udp.Snapshot()
 		out.UDPFlows = int64(u.Connections)
-		out.Sent += u.Sent
-		out.Received += u.Received
+		out.Sent += u.SentBytes
+		out.Received += u.ReceivedBytes
 	}
 	return out
 }
@@ -333,8 +333,8 @@ func (e *tunnelEntry) serveUDP(ctx context.Context, s *multipath.Session) {
 			last := u.Snapshot()
 			e.mu.Lock()
 			e.udp = nil
-			e.udpSent += last.Sent
-			e.udpReceived += last.Received
+			e.udpSent += last.SentBytes
+			e.udpReceived += last.ReceivedBytes
 			e.mu.Unlock()
 			return
 		}
