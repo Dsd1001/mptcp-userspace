@@ -347,7 +347,7 @@ func TestProductMalformedServiceIsStreamScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err = st.Write([]byte("MPS1\x02\x01")); err != nil {
+	if _, err = st.Write([]byte("MPS2\x02\x21")); err != nil {
 		t.Fatal(err)
 	}
 	var b [1]byte

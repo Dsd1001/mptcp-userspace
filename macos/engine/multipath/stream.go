@@ -77,6 +77,8 @@ type Stream struct {
 	// maintained while the Session mutex is held so CloseWrite and the FIN
 	// acknowledgement path do not need to scan the session-wide ledger.
 	pendingData int
+	lightUsed   int
+	lightAt     time.Time
 }
 
 var _ net.Conn = (*Stream)(nil)

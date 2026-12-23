@@ -11,6 +11,46 @@ const (
 	firstDataTokenRefillDiv = 8 // gated on real DATA delivery confirmation
 )
 
+// A Stream is light while it sends little: the start of every response, and
+// connections that never send much, such as web requests, voice or games. One
+// backend answer usually arrives as several reads, so prioritizing only the
+// first frame would leave the rest of a small answer behind bulk DATA.
+const (
+	lightStreamBytes = 64 << 10
+	lightStreamRate  = 512 << 10 // bytes per second regained while not in bulk
+	lightStreamDebt  = 2 * lightStreamBytes
+)
+
+// lightLocked charges one new DATA frame. Bulk Streams always have DATA
+// waiting for confirmation and therefore regain nothing.
+func (st *Stream) lightLocked(cost int, now time.Time) bool {
+	if st.pendingData <= 2 && !st.lightAt.IsZero() {
+		st.lightUsed = max(0, st.lightUsed-int(min(1, now.Sub(st.lightAt).Seconds())*lightStreamRate))
+	}
+	st.lightAt = now
+	st.lightUsed = min(lightStreamDebt, st.lightUsed+cost)
+	return st.lightUsed <= lightStreamBytes
+}
+
+func (p *outbound) fast() bool {
+	return p.generation == 0 && (p.f.offset == 0 || p.light)
+}
+
+// updateFastReadyLocked keeps a Stream in the fast lane exactly while its
+// oldest waiting frame qualifies.
+func (s *Session) updateFastReadyLocked(rq *dataReadyQueue) {
+	want := false
+	if top := rq.frames.Front(); top != nil && s.scheduler.configured == SchedulerWeighted {
+		want = top.Value.(*outbound).fast()
+	}
+	if want && rq.fastEntry == nil {
+		rq.fastEntry = s.fastReady.PushBack(rq)
+	} else if !want && rq.fastEntry != nil {
+		s.fastReady.Remove(rq.fastEntry)
+		rq.fastEntry = nil
+	}
+}
+
 func (s *Session) firstDataTokenCapLocked() int {
 	if len(s.streams) >= 64 || s.readyDataBytes >= 8<<20 {
 		return firstDataTokenCapBusy
@@ -38,7 +78,7 @@ func (s *Session) firstDataCandidateLocked() (*dataReadyQueue, int) {
 		return nil, 0
 	}
 	p, _ := rq.frames.Front().Value.(*outbound)
-	if p == nil || p.f.offset != 0 || p.generation != 0 {
+	if p == nil || !p.fast() {
 		return nil, 0
 	}
 	if p.cost > s.firstDataTokens {
@@ -70,8 +110,7 @@ func (s *Session) firstDataOnReceiptLocked(p *outbound) {
 // DATA-class fairness rule. A saturated normal flight must not stop an
 // eligible short request or response from claiming its bounded bypass slot.
 func (s *Session) firstDataCarrierLocked(p *outbound, now time.Time) *carrier {
-	if s.scheduler.configured != SchedulerWeighted || p == nil || p.f.kind != kindData ||
-		p.f.offset != 0 || p.generation != 0 {
+	if s.scheduler.configured != SchedulerWeighted || p == nil || p.f.kind != kindData || !p.fast() {
 		return nil
 	}
 	flight := 0

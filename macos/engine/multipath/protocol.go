@@ -22,8 +22,8 @@ import (
 )
 
 const (
-	Version             = "1.1.8"
-	CapabilityRevision  = 8 // MPX/4 Protocol Version 4 Stable; RC8 product fast-start/UoT capability
+	Version             = "2.0.0"
+	CapabilityRevision  = 9 // shared tunnel with named routes
 	ProtocolRelease     = "protocol-v4.0.0"
 	ProtocolReleaseSHA  = "44f587fd279ed2238b070dd68114c76822353f4d"
 	MaxPayload          = 32768

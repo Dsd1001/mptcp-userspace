@@ -7,7 +7,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -52,46 +51,12 @@ func (t *terminal) confirm(label string) (bool, error) {
 }
 func (t *terminal) configure(c Config) (Config, error) {
 	var err error
-	fmt.Fprintln(t.out, "请使用独立于旧 Native MPTCP 和 SS backend 的新聚合端口。传输密钥不是 SS 密码。")
-	if c.ListenTCP, err = t.line("TCP 聚合监听", c.ListenTCP); err != nil {
+	fmt.Fprintln(t.out, "所有客户端都连接这一个监听端口，再按名称转发到下面的目的地。传输密钥不是 SS 密码。")
+	if c.Listen, err = t.line("隧道监听", c.Listen); err != nil {
 		return c, err
 	}
-	if c.BackendTCP, err = t.line("已有 SS TCP backend", c.BackendTCP); err != nil {
+	if c.Routes, err = t.routes(c.Routes); err != nil {
 		return c, err
-	}
-	defaultUDP := "n"
-	if c.UDPEnabled {
-		defaultUDP = "y"
-	}
-	udp, err := t.line("启用原生 UDP 多路径？y/n", defaultUDP)
-	if err != nil {
-		return c, err
-	}
-	if udp != "y" && udp != "n" {
-		return c, errors.New("请输入 y 或 n")
-	}
-	c.UDPEnabled = udp == "y"
-	defaultUOT := "n"
-	if c.UOTEnabled {
-		defaultUOT = "y"
-	}
-	uot, err := t.line("允许客户端使用 UoT（UDP 经 TCP 传输）？y/n", defaultUOT)
-	if err != nil {
-		return c, err
-	}
-	if uot != "y" && uot != "n" {
-		return c, errors.New("请输入 y 或 n")
-	}
-	c.UOTEnabled = uot == "y"
-	if c.UDPEnabled {
-		if c.ListenUDP, err = t.line("UDP 聚合监听", c.ListenUDP); err != nil {
-			return c, err
-		}
-	}
-	if c.UDPEnabled || c.UOTEnabled {
-		if c.BackendUDP, err = t.line("已有 SS UDP backend", c.BackendUDP); err != nil {
-			return c, err
-		}
 	}
 	defaultScheduler := c.SchedulerMode
 	if defaultScheduler == "" {
@@ -110,22 +75,59 @@ func (t *terminal) configure(c Config) (Config, error) {
 		return c, err
 	}
 	if key == "new" {
-		c.TransportKey, err = multipath.NewKey()
-		if err != nil {
+		if c.TransportKey, err = multipath.NewKey(); err != nil {
 			return c, err
 		}
 	} else if key != "" {
 		c.TransportKey = key
 	}
-	sessions, err := t.line("最多客户端会话数", strconv.Itoa(c.MaxSessions))
+	sessions, err := t.line("最多同时在线的设备数", strconv.Itoa(c.MaxSessions))
 	if err != nil {
 		return c, err
 	}
-	c.MaxSessions, err = strconv.Atoi(sessions)
-	if err != nil {
+	if c.MaxSessions, err = strconv.Atoi(sessions); err != nil {
 		return c, err
 	}
 	return c, c.validate()
+}
+
+func (t *terminal) routes(routes []Route) ([]Route, error) {
+	routes = append([]Route(nil), routes...)
+	for {
+		fmt.Fprintln(t.out, "当前目的地：")
+		for _, r := range routes {
+			udp := r.UDP
+			if udp == "" {
+				udp = "无"
+			}
+			fmt.Fprintf(t.out, "  %s  TCP %s  UDP %s\n", r.Name, r.TCP, udp)
+		}
+		text, err := t.line("新增或修改：名称 TCP地址 [UDP地址]；删除：-名称；回车完成", "")
+		if err != nil || text == "" {
+			return routes, err
+		}
+		fields := strings.Fields(text)
+		name := strings.TrimPrefix(fields[0], "-")
+		remove := name != fields[0]
+		if remove != (len(fields) == 1) || len(fields) > 3 {
+			fmt.Fprintln(t.out, "格式不对，例如：hkt 203.0.113.8:8443 203.0.113.8:8443")
+			continue
+		}
+		kept := routes[:0]
+		for _, r := range routes {
+			if r.Name != name {
+				kept = append(kept, r)
+			}
+		}
+		routes = kept
+		if !remove {
+			r := Route{Name: name, TCP: fields[1]}
+			if len(fields) == 3 {
+				r.UDP = fields[2]
+			}
+			routes = append(routes, r)
+		}
+	}
 }
 
 func configPath(m *manager, o options, server bool) (string, error) {
@@ -299,50 +301,34 @@ func doctor(ctx context.Context, m *manager, c Config, out io.Writer) error {
 		return err
 	}
 	fmt.Fprintf(out, "版本 %s；主机 %s/%s；配置有效；传输密钥已隐藏。\n", multipath.Version, runtime.GOOS, runtime.GOARCH)
-	fmt.Fprintln(out, "运行协议为应用层 MPX/4 Protocol Version 4 Stable（protocol-v4.0.0）；Client/Landing 建议使用同一 1.0.0 套件。无需启用内核 MPTCP，不修改防火墙、路由或 SS 配置。")
+	fmt.Fprintln(out, "2.0 只接受 2.0 客户端。检查不修改防火墙、路由或其他服务。")
 	var failures []error
-	probe, cancel := context.WithTimeout(ctx, 3*time.Second)
-	backend, err := multipath.PlainDial(probe, c.BackendTCP)
-	cancel()
-	if err != nil {
-		fmt.Fprintf(out, "TCP backend 不可连接：%v\n", err)
-		failures = append(failures, err)
-	} else {
+	for _, r := range c.Routes {
+		started := time.Now()
+		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
+		backend, err := multipath.PlainDial(probe, r.TCP)
+		cancel()
+		if err != nil {
+			fmt.Fprintf(out, "目的地 %s（%s）不可连接：%v\n", r.Name, r.TCP, err)
+			failures = append(failures, fmt.Errorf("目的地 %s: %w", r.Name, err))
+			continue
+		}
 		backend.Close()
-		fmt.Fprintln(out, "TCP backend 接受连接；尚未验证 SS 密码、算法或应用请求。")
-	}
-	if c.UOTEnabled {
-		fmt.Fprintln(out, "UoT 已启用：复用 TCP 聚合监听；客户端需选择 UoT，不需要 Relay 的 UDP 转发端口。")
-	}
-	if c.UDPEnabled || c.UOTEnabled {
-		fmt.Fprintln(out, "UDP backend 的可达性不能由 UDP dial 证明；需要通过实际 SS UDP 请求验收。")
+		fmt.Fprintf(out, "目的地 %s（%s）可连接，用时 %.1f 毫秒。\n", r.Name, r.TCP, time.Since(started).Seconds()*1000)
+		if r.UDP != "" {
+			fmt.Fprintf(out, "目的地 %s 的 UDP（%s）需要实际请求才能验证。\n", r.Name, r.UDP)
+		}
 	}
 	if m.active() {
-		fmt.Fprintln(out, "受管服务为 active；为避免端口冲突，未再次绑定监听端口。")
+		fmt.Fprintln(out, "服务正在运行；为避免端口冲突，未再次绑定监听端口。")
 	} else {
-		l, e := multipath.PlainListen(ctx, c.ListenTCP)
+		l, e := multipath.PlainListen(ctx, c.Listen)
 		if e != nil {
-			fmt.Fprintf(out, "TCP 监听端口不可绑定：%v\n", e)
+			fmt.Fprintf(out, "监听端口不可绑定：%v\n", e)
 			failures = append(failures, e)
 		} else {
 			l.Close()
-			fmt.Fprintln(out, "TCP 监听端口可绑定（检查后立即释放）。")
-		}
-		if c.UDPEnabled {
-			a, e := net.ResolveUDPAddr("udp", c.ListenUDP)
-			if e == nil {
-				var u *net.UDPConn
-				u, e = net.ListenUDP("udp", a)
-				if e == nil {
-					u.Close()
-				}
-			}
-			if e != nil {
-				fmt.Fprintf(out, "UDP 监听端口不可绑定：%v\n", e)
-				failures = append(failures, e)
-			} else {
-				fmt.Fprintln(out, "UDP 监听端口可绑定（检查后立即释放）。")
-			}
+			fmt.Fprintln(out, "监听端口可绑定（检查后立即释放）。")
 		}
 	}
 	if m.staged {
@@ -353,7 +339,7 @@ func doctor(ctx context.Context, m *manager, c Config, out io.Writer) error {
 
 func menu(ctx context.Context, o options, t *terminal) error {
 	for {
-		fmt.Fprintf(t.out, "\n=== MPTCP Landing %s · 应用层多路径（实验版）===\n", multipath.Version)
+		fmt.Fprintf(t.out, "\n=== MPTCP Landing %s · 共享隧道 ===\n", multipath.Version)
 		fmt.Fprintln(t.out, "1 安装/初始化   2 编辑配置   3 环境与端口检查\n4 启动          5 停止       6 重启\n7 状态          8 最近日志   9 实时日志\n10 升级         11 回滚      12 卸载\n13 显示连接密钥（敏感）      0 退出")
 		choice, err := t.line("选择", "")
 		if err == io.EOF {

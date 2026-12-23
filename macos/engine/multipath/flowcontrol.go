@@ -681,10 +681,7 @@ func (s *Session) readyLocked(p *outbound, front bool) {
 			rq.entry = s.readyStreams.PushBack(rq)
 		}
 	}
-	if s.scheduler.configured == SchedulerWeighted && p.f.offset == 0 && p.generation == 0 &&
-		rq.fastEntry == nil && rq.frames.Front() != nil && rq.frames.Front().Value == p {
-		rq.fastEntry = s.fastReady.PushBack(rq)
-	}
+	s.updateFastReadyLocked(rq)
 	if rq.frames.Len() >= 4 {
 		s.bulkReady = rq
 	}
@@ -706,14 +703,7 @@ func (s *Session) unreadyLocked(p *outbound) {
 	}
 	rq.frames.Remove(p.ready)
 	p.ready = nil
-	if rq.fastEntry != nil {
-		top := rq.frames.Front()
-		if top == nil || top.Value.(*outbound).f.offset != 0 ||
-			top.Value.(*outbound).generation != 0 {
-			s.fastReady.Remove(rq.fastEntry)
-			rq.fastEntry = nil
-		}
-	}
+	s.updateFastReadyLocked(rq)
 	if s.readyFrames > 0 {
 		s.readyFrames--
 	}

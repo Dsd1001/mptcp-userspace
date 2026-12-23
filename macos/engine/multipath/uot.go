@@ -62,6 +62,7 @@ type clientUOTFlow struct {
 // into a replacement Stream or Session.
 type UOTClient struct {
 	session                 *Session
+	route                   string
 	ctx                     context.Context
 	cancel                  context.CancelFunc
 	listener                *net.UDPConn
@@ -83,7 +84,13 @@ func StartClientUOT(s *Session, listen string) (*UOTClient, error) {
 	}
 	s.udpStarted = true
 	s.mu.Unlock()
-	probe, err := s.openProductService(s.ctx, productServiceProbe)
+	return StartClientUOTRoute(s, listen, "")
+}
+
+// StartClientUOTRoute serves one local UDP entry of a shared Session. Each
+// route has its own listener, associations and queue limit.
+func StartClientUOTRoute(s *Session, listen, route string) (*UOTClient, error) {
+	probe, err := s.openProductService(s.ctx, productServiceProbe, route)
 	if err != nil {
 		return nil, fmt.Errorf("UoT capability check: %w", err)
 	}
@@ -93,7 +100,7 @@ func StartClientUOT(s *Session, listen string) (*UOTClient, error) {
 		return nil, err
 	}
 	ctx, cancel := context.WithCancel(s.ctx)
-	u := &UOTClient{session: s, ctx: ctx, cancel: cancel, listener: listener,
+	u := &UOTClient{session: s, route: route, ctx: ctx, cancel: cancel, listener: listener,
 		flows: make(map[netip.AddrPort]*clientUOTFlow), done: make(chan struct{})}
 	u.wg.Add(2)
 	go u.readLocal()
@@ -183,7 +190,7 @@ func (u *UOTClient) runFlow(flow *clientUOTFlow) {
 			}
 		}
 	}()
-	st, err := u.session.openProductService(flow.ctx, productServiceUOT)
+	st, err := u.session.openProductService(flow.ctx, productServiceUOT, u.route)
 	if err != nil {
 		return
 	}

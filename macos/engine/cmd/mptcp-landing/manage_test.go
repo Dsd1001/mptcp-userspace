@@ -80,8 +80,7 @@ func TestStagingInstallUpgradeRollbackUninstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	changed := c
-	changed.ListenTCP = "0.0.0.0:24002"
-	changed.ListenUDP = "0.0.0.0:24002"
+	changed.Listen = "0.0.0.0:24002"
 	if err := m.setConfig(changed); err != nil {
 		t.Fatal(err)
 	}
@@ -224,8 +223,9 @@ func TestConfigValidationPrivacyAndCLI(t *testing.T) {
 		t.Fatal("world-readable key accepted")
 	}
 	os.Chmod(path, 0600)
-	for _, mutate := range []func(*Config){func(v *Config) { v.SchemaVersion = 2 }, func(v *Config) { v.TransportKey = "password" }, func(v *Config) { v.ListenTCP = v.BackendTCP }, func(v *Config) { v.MaxSessions = 17 }} {
+	for _, mutate := range []func(*Config){func(v *Config) { v.SchemaVersion = 1 }, func(v *Config) { v.TransportKey = "password" }, func(v *Config) { v.Routes[0].TCP = "127.0.0.1:24001" }, func(v *Config) { v.MaxSessions = 65 }} {
 		broken := c
+		broken.Routes = append([]Route(nil), c.Routes...)
 		mutate(&broken)
 		if broken.validate() == nil {
 			t.Fatal("invalid config accepted")
@@ -260,7 +260,7 @@ func TestConfigValidationPrivacyAndCLI(t *testing.T) {
 func TestInteractiveInstallAndCancel(t *testing.T) {
 	root := filepath.Join(t.TempDir(), "interactive")
 	var out bytes.Buffer
-	input := "1\n" + strings.Repeat("\n", 9) + "yes\n7\n0\n"
+	input := "1\n" + strings.Repeat("\n", 5) + "yes\n7\n0\n"
 	if err := runCLI(context.Background(), []string{"--root", root}, strings.NewReader(input), &out); err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestInteractiveInstallAndCancel(t *testing.T) {
 		t.Fatal("interactive install key leaked")
 	}
 	other := filepath.Join(t.TempDir(), "cancelled")
-	input = "1\n" + strings.Repeat("\n", 9) + "no\n0\n"
+	input = "1\n" + strings.Repeat("\n", 5) + "no\n0\n"
 	if err = runCLI(context.Background(), []string{"--root", other}, strings.NewReader(input), io.Discard); err != nil {
 		t.Fatal(err)
 	}
@@ -324,17 +324,15 @@ func TestForegroundServerTCPUDPAndStatus(t *testing.T) {
 	address := reserved.Addr().String()
 	reserved.Close()
 	c, _ := defaultConfig()
-	c.ListenTCP = address
-	c.ListenUDP = address
-	c.BackendTCP = backend.Addr().String()
-	c.BackendUDP = udpBackend.LocalAddr().String()
+	c.Listen = address
+	c.Routes = []Route{{Name: "echo", TCP: backend.Addr().String(), UDP: udpBackend.LocalAddr().String()}}
 	status := filepath.Join(t.TempDir(), "status.json")
 	stopped := make(chan error, 1)
 	go func() { stopped <- runServer(ctx, c, status, io.Discard) }()
 	var client *multipath.Session
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		client, err = multipath.DialClient(ctx, []string{address, address}, c.TransportKey)
+		client, err = multipath.DialTunnel(ctx, []string{address, address}, c.TransportKey, multipath.SchedulerAuto, nil)
 		if err == nil {
 			break
 		}
@@ -349,7 +347,7 @@ func TestForegroundServerTCPUDPAndStatus(t *testing.T) {
 	if err = client.WaitPaths(request, 2); err != nil {
 		t.Fatal(err)
 	}
-	stream, err := client.Open(request)
+	stream, err := client.OpenRoute(request, "echo")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -375,14 +373,11 @@ func TestForegroundServerTCPUDPAndStatus(t *testing.T) {
 		t.Fatal("foreground TCP mismatch")
 	}
 	stream.Close()
-	udp, err := multipath.StartClientUDP(client, c.TransportKey, "127.0.0.1:0", []string{address, address})
+	udp, err := multipath.StartClientUOTRoute(client, "127.0.0.1:0", "echo")
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer udp.Close()
-	if err = udp.WaitPaths(request, 2); err != nil {
-		t.Fatal(err)
-	}
 	app, err := net.DialUDP("udp", nil, udp.Addr().(*net.UDPAddr))
 	if err != nil {
 		t.Fatal(err)

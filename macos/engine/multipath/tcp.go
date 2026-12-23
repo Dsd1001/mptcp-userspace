@@ -174,6 +174,9 @@ func (s *Session) maintainCarrier(id uint64, address string, key []byte) {
 		// Candidate JOIN rejection is Carrier-scoped and does not mutate the live
 		// Session. Local scheduler policy is intentionally absent from Core wire state.
 		s.recordDialError(id, address, err)
+		if errors.Is(err, ErrSessionExpired) && s.endIfLost() {
+			return
+		}
 		timer := time.NewTimer(delay)
 		select {
 		case <-s.ctx.Done():
@@ -185,6 +188,10 @@ func (s *Session) maintainCarrier(id uint64, address string, key []byte) {
 	}
 }
 
+// MaxServerSessions bounds the clients of one Landing. A tunnel Landing serves
+// every device, so it needs more room than one Landing per destination did.
+const MaxServerSessions = 64
+
 // Server owns a session registry shared with the independent UDP listener.
 type Server struct {
 	udpStarted                           bool
@@ -192,7 +199,9 @@ type Server struct {
 	cancel                               context.CancelFunc
 	key                                  []byte
 	backend                              string
-	uotBackend                           *net.UDPAddr
+	single                               serverRoute // backend of a server without a route table
+	routes                               map[string]*serverRoute
+	bulkBackends                         atomic.Int64
 	maxSessions                          int
 	schedulerDefault                     SchedulerMode
 	mu                                   sync.Mutex
@@ -219,6 +228,10 @@ func NewServer(ctx context.Context, token, backend string, maxSessions int) (*Se
 // modes in Core. A RECEIVE_CAPACITY_HINT may still let Auto select Weighted
 // behavior for server-to-client traffic without changing Core semantics.
 func NewServerWithScheduler(ctx context.Context, token, backend string, maxSessions int, requested SchedulerMode) (*Server, error) {
+	return newServer(ctx, token, backend, maxSessions, requested)
+}
+
+func newServer(ctx context.Context, token, backend string, maxSessions int, requested SchedulerMode) (*Server, error) {
 	mode, err := ParseSchedulerMode(string(requested))
 	if err != nil {
 		return nil, err
@@ -227,14 +240,14 @@ func NewServerWithScheduler(ctx context.Context, token, backend string, maxSessi
 	if err != nil {
 		return nil, err
 	}
-	if maxSessions < 1 || maxSessions > 16 {
-		return nil, errors.New("max_sessions must be 1-16")
+	if maxSessions < 1 || maxSessions > MaxServerSessions {
+		return nil, fmt.Errorf("max_sessions must be 1-%d", MaxServerSessions)
 	}
 	if _, _, err = net.SplitHostPort(backend); err != nil {
 		return nil, err
 	}
 	child, cancel := context.WithCancel(ctx)
-	return &Server{ctx: child, cancel: cancel, key: key, backend: backend, maxSessions: maxSessions, schedulerDefault: mode, relays: newRelayShare(), sessions: make(map[sessionID]*Session), handshakes: make(map[net.Conn]bool)}, nil
+	return &Server{ctx: child, cancel: cancel, key: key, backend: backend, single: serverRoute{tcp: backend}, maxSessions: maxSessions, schedulerDefault: mode, relays: newRelayShare(), sessions: make(map[sessionID]*Session), handshakes: make(map[net.Conn]bool)}, nil
 }
 
 func (srv *Server) session(id sessionID) *Session {
@@ -326,6 +339,8 @@ func (srv *Server) attach(c net.Conn) error {
 	key := srv.key
 	if productMux {
 		key = productServiceKey(key)
+	} else if err == nil && srv.routes != nil {
+		err = ErrProtocol // a tunnel Landing serves no raw or older clients
 	}
 	var h incomingHandshake
 	if err == nil {

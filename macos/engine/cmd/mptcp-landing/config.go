@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,22 +15,29 @@ import (
 	"mptcp-desktop/engine/multipath"
 )
 
+const configSchema = 2
+
+// Config describes a tunnel Landing: one listener for every client, and the
+// destinations those clients may choose by name.
 type Config struct {
-	SchemaVersion int    `json:"schema_version"`
-	ListenTCP     string `json:"listen_tcp"`
-	ListenUDP     string `json:"listen_udp"`
-	BackendTCP    string `json:"backend_tcp"`
-	BackendUDP    string `json:"backend_udp"`
-	UDPEnabled    bool   `json:"udp_enabled"`
-	UOTEnabled    bool   `json:"uot_enabled,omitempty"`
-	TransportKey  string `json:"transport_key"`
-	MaxSessions   int    `json:"max_sessions"`
-	SchedulerMode string `json:"scheduler_mode,omitempty"`
+	SchemaVersion int     `json:"schema_version"`
+	Listen        string  `json:"listen"`
+	TransportKey  string  `json:"transport_key"`
+	MaxSessions   int     `json:"max_sessions"`
+	SchedulerMode string  `json:"scheduler_mode,omitempty"`
+	Routes        []Route `json:"routes"`
+}
+
+// Route maps a name to fixed TCP and, optionally, UDP addresses.
+type Route struct {
+	Name string `json:"name"`
+	TCP  string `json:"tcp"`
+	UDP  string `json:"udp,omitempty"`
 }
 
 func defaultConfig() (Config, error) {
 	key, err := multipath.NewKey()
-	return Config{SchemaVersion: 1, ListenTCP: "0.0.0.0:24001", ListenUDP: "0.0.0.0:24001", BackendTCP: "127.0.0.1:8388", BackendUDP: "127.0.0.1:8388", UDPEnabled: true, TransportKey: key, MaxSessions: 8, SchedulerMode: string(multipath.SchedulerAuto)}, err
+	return Config{SchemaVersion: configSchema, Listen: "0.0.0.0:24001", TransportKey: key, MaxSessions: 16, SchedulerMode: string(multipath.SchedulerAuto), Routes: []Route{{Name: "local", TCP: "127.0.0.1:8388", UDP: "127.0.0.1:8388"}}}, err
 }
 
 func endpoint(address string, listen bool) error {
@@ -53,58 +59,66 @@ func endpoint(address string, listen bool) error {
 	}
 	return nil
 }
+
 func (c Config) validate() error {
-	if c.SchemaVersion != 1 {
-		return errors.New("Landing 仅接受 schema_version=1")
+	if c.SchemaVersion != configSchema {
+		return errors.New("2.0 Landing 只接受 schema_version=2 的隧道配置；1.x 配置需要重新填写目的地")
 	}
 	if _, err := multipath.ParseKey(c.TransportKey); err != nil {
 		return err
 	}
-	if c.MaxSessions < 1 || c.MaxSessions > 16 {
-		return errors.New("max_sessions 必须为 1..16")
+	if c.MaxSessions < 1 || c.MaxSessions > multipath.MaxServerSessions {
+		return fmt.Errorf("max_sessions 必须为 1..%d", multipath.MaxServerSessions)
 	}
 	if _, err := multipath.ParseSchedulerMode(c.SchedulerMode); err != nil {
 		return fmt.Errorf("scheduler_mode: %w", err)
 	}
-	if c.UOTEnabled {
-		if err := endpoint(c.BackendUDP, false); err != nil {
-			return fmt.Errorf("UoT backend_udp: %w", err)
-		}
+	if err := endpoint(c.Listen, true); err != nil {
+		return err
 	}
-	pairs := [][2]string{{c.ListenTCP, c.BackendTCP}}
-	if c.UDPEnabled {
-		pairs = append(pairs, [2]string{c.ListenUDP, c.BackendUDP})
+	if len(c.Routes) < 1 || len(c.Routes) > 32 {
+		return errors.New("需要 1-32 个目的地")
 	}
-	for _, pair := range pairs {
-		if err := endpoint(pair[0], true); err != nil {
-			return err
+	listenHost, listenPort, _ := net.SplitHostPort(c.Listen)
+	seen := map[string]bool{}
+	for _, r := range c.Routes {
+		if !multipath.ValidRouteName(r.Name) || seen[r.Name] {
+			return fmt.Errorf("目的地名称 %q 无效或重复（小写字母、数字、-、_，最长 %d）", r.Name, multipath.MaxRouteName)
 		}
-		if err := endpoint(pair[1], false); err != nil {
-			return err
+		seen[r.Name] = true
+		if err := endpoint(r.TCP, false); err != nil {
+			return fmt.Errorf("目的地 %s: %w", r.Name, err)
 		}
-		lh, lp, _ := net.SplitHostPort(pair[0])
-		bh, bp, _ := net.SplitHostPort(pair[1])
-		if lp == bp && (net.ParseIP(lh).IsUnspecified() || lh == bh) {
-			return errors.New("聚合监听端口与 backend 可能形成回环；必须使用独立端口")
+		if r.UDP != "" {
+			if err := endpoint(r.UDP, false); err != nil {
+				return fmt.Errorf("目的地 %s 的 UDP: %w", r.Name, err)
+			}
+		}
+		host, port, _ := net.SplitHostPort(r.TCP)
+		if port == listenPort && (host == listenHost || net.ParseIP(host).IsLoopback() && net.ParseIP(listenHost).IsUnspecified()) {
+			return fmt.Errorf("目的地 %s 指向本隧道自己的监听端口，会形成回环", r.Name)
 		}
 	}
 	return nil
 }
+
 func decodeConfig(b []byte) (Config, error) {
 	var c Config
 	if len(b) > 64<<10 {
 		return c, errors.New("配置超过 64 KiB")
 	}
-	d := json.NewDecoder(bytes.NewReader(b))
-	d.DisallowUnknownFields()
-	if err := d.Decode(&c); err != nil {
-		return c, err
+	var header struct {
+		SchemaVersion int `json:"schema_version"`
 	}
-	if err := d.Decode(new(any)); err != io.EOF {
-		return c, errors.New("配置必须只有一个 JSON 对象")
+	if err := json.Unmarshal(b, &header); err == nil && header.SchemaVersion != configSchema {
+		return c, Config{SchemaVersion: header.SchemaVersion}.validate()
+	}
+	if err := multipath.DecodeStrictJSON(b, &c); err != nil {
+		return c, err
 	}
 	return c, c.validate()
 }
+
 func readConfig(path string) (Config, error) {
 	var c Config
 	f, err := os.Open(path)
@@ -135,38 +149,27 @@ func runServer(ctx context.Context, c Config, statusFile string, out io.Writer) 
 	if err := c.validate(); err != nil {
 		return err
 	}
-	srv, err := multipath.NewServerWithScheduler(ctx, c.TransportKey, c.BackendTCP, c.MaxSessions, multipath.SchedulerMode(c.SchedulerMode))
+	routes := make([]multipath.Route, len(c.Routes))
+	for i, r := range c.Routes {
+		routes[i] = multipath.Route{Name: r.Name, TCP: r.TCP, UDP: r.UDP}
+	}
+	srv, err := multipath.NewTunnelServer(ctx, c.TransportKey, routes, c.MaxSessions, multipath.SchedulerMode(c.SchedulerMode))
 	if err != nil {
 		return err
 	}
 	defer srv.Close()
-	if c.UOTEnabled {
-		if err := srv.EnableUOT(c.BackendUDP); err != nil {
-			return err
-		}
-	}
-	listener, err := multipath.PlainListen(ctx, c.ListenTCP)
+	listener, err := multipath.PlainListen(ctx, c.Listen)
 	if err != nil {
 		return err
 	}
 	defer listener.Close()
-	var udp *multipath.UDPServer
-	var udpDone <-chan struct{}
-	if c.UDPEnabled {
-		udp, err = multipath.StartUDPServer(srv, c.ListenUDP, c.BackendUDP)
-		if err != nil {
-			return err
-		}
-		defer udp.Close()
-		udpDone = udp.Done()
-	}
 	stopped := make(chan error, 1)
 	go func() { stopped <- srv.Serve(listener) }()
 	if err = notifyReady(); err != nil {
 		return err
 	}
 	mode, _ := multipath.ParseSchedulerMode(c.SchedulerMode)
-	fmt.Fprintf(out, "MPTCP Landing %s：Userspace TCP=%s 原生UDP=%t UoT=%t；Scheduler=%s（本地策略）；不使用内核 MPTCP。\n", multipath.Version, listener.Addr(), c.UDPEnabled, c.UOTEnabled, mode)
+	fmt.Fprintf(out, "MPTCP Landing %s：隧道监听 %s；%d 个目的地；Scheduler=%s\n", multipath.Version, listener.Addr(), len(routes), mode)
 	started := time.Now()
 	ticker := time.NewTicker(2 * time.Second)
 	defer ticker.Stop()
@@ -178,30 +181,18 @@ func runServer(ctx context.Context, c Config, statusFile string, out io.Writer) 
 			return nil
 		case err := <-stopped:
 			return err
-		case <-udpDone:
-			if ctx.Err() != nil {
-				return nil
-			}
-			if udp.Err() != nil {
-				return udp.Err()
-			}
-			return errors.New("UDP listener unexpectedly stopped")
 		case <-ticker.C:
 			if statusFile != "" {
 				status := struct {
-					UOTEnabled    bool                     `json:"uot_enabled"`
 					Version       string                   `json:"version"`
 					SourceID      string                   `json:"source_id"`
 					WireProtocol  int                      `json:"wire_protocol"`
 					Admission     multipath.AdmissionStats `json:"admission"`
 					Updated       string                   `json:"updated"`
 					UptimeSeconds int64                    `json:"uptime_seconds"`
+					Routes        []multipath.RouteStats   `json:"routes"`
 					TCP           []multipath.Stats        `json:"tcp"`
-					UDP           []multipath.UDPStats     `json:"udp,omitempty"`
-				}{UOTEnabled: c.UOTEnabled, Version: multipath.Version, SourceID: multipath.SourceID, WireProtocol: multipath.WireProtocol, Admission: srv.AdmissionSnapshot(), Updated: time.Now().UTC().Format(time.RFC3339), UptimeSeconds: int64(time.Since(started).Seconds()), TCP: srv.Snapshots()}
-				if udp != nil {
-					status.UDP = udp.Snapshots()
-				}
+				}{Version: multipath.Version, SourceID: multipath.SourceID, WireProtocol: multipath.WireProtocol, Admission: srv.AdmissionSnapshot(), Updated: time.Now().UTC().Format(time.RFC3339), UptimeSeconds: int64(time.Since(started).Seconds()), Routes: srv.RouteSnapshots(), TCP: srv.Snapshots()}
 				b, e := json.MarshalIndent(status, "", "  ")
 				if e == nil {
 					e = atomicFile(statusFile, append(b, '\n'), 0600)

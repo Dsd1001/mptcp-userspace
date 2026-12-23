@@ -1,8 +1,8 @@
 package multipath
 
-// This file is a product service envelope, not an MPX/4 extension. Legacy
-// connections still begin with MPX\x00. Opt-in connections put this envelope
-// outside the unchanged MPX handshake and carry service headers as Stream DATA.
+// This file is a product service envelope, not an MPX/4 extension. Tunnel
+// connections put this envelope outside the unchanged MPX handshake and carry
+// service headers, including the destination route name, as Stream DATA.
 import (
 	"bytes"
 	"context"
@@ -14,11 +14,11 @@ import (
 )
 
 const (
-	productCarrierPreface              = "MPTU\x00\x00\x00\x01"
+	productCarrierPreface              = "MPTU\x00\x00\x00\x02"
 	productServiceProbe           byte = 0
 	productServiceTCP             byte = 1
 	productServiceUOT             byte = 2
-	productMaxUOTFlows                 = 512
+	productMaxUOTFlows                 = 1024
 	productPreopenPoolSize             = 16
 	productPreopenMaxAge               = 2 * time.Minute
 	productPreopenRefillInterval       = 5 * time.Second
@@ -32,7 +32,7 @@ var ErrUOTUnsupported = errors.New("Landing UoT capability is disabled or unsupp
 // Stripping/inserting the public envelope cannot convert a product session into
 // a raw TCP session: those sessions use different authentication keys.
 func productServiceKey(key []byte) []byte {
-	return mac(key, "mptcp-userspace/product-services/v1/mpx-key")
+	return mac(key, "mptcp-userspace/product-services/v2/mpx-key")
 }
 
 func DialClientWithUOTPolicy(ctx context.Context, addresses []string, token string, mode SchedulerMode, capacities []PathCapacity) (*Session, error) {
@@ -95,20 +95,28 @@ func readProductCarrier(c net.Conn) (net.Conn, bool, error) {
 // EnableUOT configures a fixed UDP destination. It opens no public UDP socket.
 // Native UDP is an independent Landing capability and may remain enabled.
 func (srv *Server) EnableUOT(backend string) error {
-	a, err := net.ResolveUDPAddr("udp", backend)
+	a, err := resolveUOTBackend(backend)
 	if err != nil {
 		return err
-	}
-	if a.Port < 1 || a.IP == nil || a.IP.IsUnspecified() || a.IP.IsMulticast() {
-		return errors.New("UoT backend requires a unicast IP and nonzero port")
 	}
 	srv.mu.Lock()
 	defer srv.mu.Unlock()
 	if srv.started || srv.ctx.Err() != nil {
 		return errors.New("configure UoT before starting Landing")
 	}
-	srv.uotBackend = a
+	srv.single.udp = a
 	return nil
+}
+
+func resolveUOTBackend(backend string) (*net.UDPAddr, error) {
+	a, err := net.ResolveUDPAddr("udp", backend)
+	if err != nil {
+		return nil, err
+	}
+	if a.Port < 1 || a.IP == nil || a.IP.IsUnspecified() || a.IP.IsMulticast() {
+		return nil, errors.New("UoT backend requires a unicast IP and nonzero port")
+	}
+	return a, nil
 }
 
 func (s *Session) startProductStreamPool() {
@@ -229,7 +237,7 @@ func (s *Session) OpenTCP(ctx context.Context) (*Stream, error) {
 	if !s.productMux {
 		return s.Open(ctx)
 	}
-	return s.openProductService(ctx, productServiceTCP)
+	return s.openProductService(ctx, productServiceTCP, "")
 }
 
 func productServiceResponseError(kind byte, response []byte) error {
@@ -242,12 +250,21 @@ func productServiceResponseError(kind byte, response []byte) error {
 	if response[5] == 1 && (kind == productServiceProbe || kind == productServiceUOT) {
 		return ErrUOTUnsupported
 	}
+	switch response[5] {
+	case productStatusUnreachable:
+		return ErrRouteUnreachable
+	case productStatusNoRoute:
+		return ErrRouteUnknown
+	}
 	return fmt.Errorf("Landing rejected product service %d (status %d)", kind, response[5])
 }
 
-func (s *Session) openProductService(parent context.Context, kind byte) (*Stream, error) {
+func (s *Session) openProductService(parent context.Context, kind byte, route string) (*Stream, error) {
 	if !s.productMux {
 		return nil, ErrUOTUnsupported
+	}
+	if len(route) > MaxRouteName {
+		return nil, ErrRouteUnknown
 	}
 	ctx, cancel := context.WithTimeout(parent, productServiceResponseTimeout)
 	defer cancel()
@@ -262,7 +279,9 @@ func (s *Session) openProductService(parent context.Context, kind byte) (*Stream
 	}
 	st.armProductReply(kind, replyDeadline)
 	st.SetWriteDeadline(deadline)
-	request := []byte{'M', 'P', 'S', '1', kind, 0}
+	// One Write keeps the whole request in a single frame. The payload may
+	// follow immediately, so a new connection costs no extra round trip.
+	request := append([]byte{'M', 'P', 'S', '2', kind, byte(len(route))}, route...)
 	err = writeAll(st, request)
 	st.SetWriteDeadline(time.Time{})
 	if err == nil && kind == productServiceProbe {
@@ -281,6 +300,8 @@ func productServiceReply(st *Stream, kind, status byte) error {
 	return writeAll(st, []byte{'M', 'P', 'A', '1', kind, status})
 }
 
+// openProductBackend serves one Stream. The client names a route; only the
+// Landing knows, and can choose, the address behind that name.
 func (srv *Server) openProductBackend(st *Stream) {
 	defer st.Close()
 	if !st.s.accept(st) {
@@ -288,7 +309,11 @@ func (srv *Server) openProductBackend(st *Stream) {
 	}
 	st.SetDeadline(time.Now().Add(productServiceSelectTimeout))
 	var request [6]byte
-	if _, err := io.ReadFull(st, request[:]); err != nil || string(request[:4]) != "MPS1" || request[5] != 0 {
+	if _, err := io.ReadFull(st, request[:]); err != nil || string(request[:4]) != "MPS2" || request[5] > MaxRouteName {
+		return
+	}
+	name := make([]byte, request[5])
+	if _, err := io.ReadFull(st, name); err != nil {
 		return
 	}
 	kind := request[4]
@@ -300,30 +325,44 @@ func (srv *Server) openProductBackend(st *Stream) {
 			st.Read(end[:])
 		}
 	}
+	r := srv.route(string(name))
+	if r == nil {
+		finish(productStatusNoRoute)
+		return
+	}
 	switch kind {
 	case productServiceProbe:
-		if srv.uotBackend == nil {
-			finish(1)
+		if r.udp == nil {
+			finish(productStatusNoUOT)
 		} else {
 			finish(0)
 		}
 	case productServiceTCP:
-		ctx, cancel := context.WithTimeout(st.s.ctx, 5*time.Second)
-		c, err := PlainDial(ctx, srv.backend)
-		cancel()
-		if err != nil {
-			finish(3)
+		if r.tcp == "" {
+			finish(productStatusNoRoute)
 			return
 		}
-		defer c.Close()
+		ctx, cancel := context.WithTimeout(st.s.ctx, 5*time.Second)
+		c, err := PlainDial(ctx, r.tcp)
+		cancel()
+		if err != nil {
+			r.failed.Add(1)
+			finish(productStatusUnreachable)
+			return
+		}
+		backend := &backendConn{HalfConn: c.(HalfConn), written: &r.up, read: &r.down, bulk: &srv.bulkBackends, since: time.Now()}
+		defer backend.Close()
 		if productServiceReply(st, kind, 0) != nil {
 			return
 		}
 		st.SetDeadline(time.Time{})
-		Bridge(st.s.ctx, st, c.(HalfConn), 15*time.Minute)
+		r.active.Add(1)
+		defer r.active.Add(-1)
+		r.opened.Add(1)
+		Bridge(st.s.ctx, st, backend, 15*time.Minute)
 	case productServiceUOT:
-		if srv.uotBackend == nil {
-			finish(1)
+		if r.udp == nil {
+			finish(productStatusNoUOT)
 			return
 		}
 		st.s.mu.Lock()
@@ -335,9 +374,10 @@ func (srv *Server) openProductBackend(st *Stream) {
 		st.s.uotActiveFlows++
 		st.s.mu.Unlock()
 		defer func() { st.s.mu.Lock(); st.s.uotActiveFlows--; st.s.mu.Unlock() }()
-		c, err := net.DialUDP("udp", nil, srv.uotBackend)
+		c, err := net.DialUDP("udp", nil, r.udp)
 		if err != nil {
-			finish(3)
+			r.failed.Add(1)
+			finish(productStatusUnreachable)
 			return
 		}
 		defer c.Close()
@@ -345,6 +385,8 @@ func (srv *Server) openProductBackend(st *Stream) {
 			return
 		}
 		st.SetDeadline(time.Time{})
+		r.udpActive.Add(1)
+		defer r.udpActive.Add(-1)
 		serveUOTBackend(st.s.ctx, st, c)
 	default:
 		finish(2)

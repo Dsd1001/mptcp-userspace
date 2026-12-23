@@ -92,6 +92,7 @@ type outbound struct {
 	attempts              int
 	timedOut              *carrier // last Carrier that missed the receipt deadline
 	firstDataTokenCharged bool
+	light                 bool // DATA of a Stream that is not sending in bulk
 }
 
 type dataReadyQueue struct {
@@ -159,6 +160,12 @@ type carrier struct {
 	// Weighted-only DATA flight controller; derived from base RTT and bounded
 	// delivered capacity. This never changes Aggregate's learned budget.
 	weightedAdaptiveBudget int
+	lean                   float64       // 0 full flight, 1 shortest Relay queue
+	stretch, stretchStep   time.Duration // extra flight for a path that became longer
+	stretchWait            time.Duration
+	stretchTrial           time.Time
+	stretchNext            time.Time
+	stretchFrom            float64
 	weightedAdaptiveAt     time.Time
 }
 
@@ -520,6 +527,22 @@ func (s *Session) validateCarrierAdmissionLocked(id, generation uint64, peer han
 		return &mpx4Failure{code: mpx4ErrResourceLimit, scope: mpx4ScopePreEstablishmentCarrier, reason: "effective MAX_CARRIERS reached", cause: ErrResourceLimit}
 	}
 	return nil
+}
+
+// lostSessionGrace lets a second Carrier prove that the Session still exists.
+const lostSessionGrace = time.Second
+
+// endIfLost ends a client Session whose Landing no longer knows it, usually
+// because the Landing restarted. Without a working Carrier such a Session can
+// never recover; waiting the full 30 seconds only delays the replacement.
+func (s *Session) endIfLost() bool {
+	s.mu.Lock()
+	lost := !s.server && !s.noPathsSince.IsZero() && time.Since(s.noPathsSince) > lostSessionGrace
+	s.mu.Unlock()
+	if lost {
+		s.stop(ErrSessionExpired)
+	}
+	return lost
 }
 
 func (s *Session) validateCarrierAdmission(id, generation uint64, peer handshakeLimits) error {
@@ -947,6 +970,7 @@ func (s *Session) queueLocked(f frame) *outbound {
 		s.dataPendingFrames++
 		s.dataPendingBytes += cost
 		if st := s.streamForCreditLocked(f.stream); st != nil {
+			p.light = st.lightLocked(cost, p.created)
 			st.pendingData++
 		}
 	} else {
