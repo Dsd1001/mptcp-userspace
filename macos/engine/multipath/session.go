@@ -143,6 +143,9 @@ type carrier struct {
 	pingAt                            time.Time
 	pingID                            uint64
 	penaltyUntil                      time.Time
+	penaltySpan                       time.Duration
+	relaySessions                     int
+	relayCheckedAt                    time.Time
 	sent, received, errors            uint64
 	lastError                         string
 	// Set only while this Carrier writer is inside writeFrames. Atomic read
@@ -162,7 +165,8 @@ type carrier struct {
 // All stream, ledger and carrier accounting lives under one mutex. Network I/O
 // and backend I/O never hold it. Readers cannot block unrelated logical flows.
 type Session struct {
-	avoidPath                                        *carrier // set only while choosing a Carrier for one retransmission
+	relays                                           *relayShare // Landing only; set before the first Carrier
+	avoidPath                                        *carrier    // set only while choosing a Carrier for one retransmission
 	pathSelection                                    PathSelectionStats
 	credit                                           connectionCredit
 	closing                                          map[uint64]*Stream
@@ -623,6 +627,9 @@ func (s *Session) detachLocked(c *carrier, err error) {
 	}
 	close(c.done)
 	c.conn.Close()
+	if s.relays != nil {
+		s.relays.forget(relayHost(c.address), s)
+	}
 	for _, p := range s.pending {
 		if p.path == c {
 			if !p.sentAt.IsZero() && !s.closed {
@@ -1424,6 +1431,7 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 		// budget. Filling a slow carrier's OS send buffer creates avoidable HOL.
 		budget := c.flightBudget()
 		if s.scheduler.configured == SchedulerWeighted && c.configuredRateBPS > 0 {
+			s.countRelaySessionsLocked(c, now)
 			budget = weightedAdaptiveFlightBudget(c, c.configuredRateBPS, now)
 		}
 		if c.outstanding >= budget {
@@ -1482,6 +1490,13 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 const (
 	streamStallTimeout   = 30 * time.Second
 	maxRetransmitTimeout = 20 * time.Second
+	minRetransmitTimeout = 300 * time.Millisecond
+	// A lost packet can hold a healthy TCP Carrier for a few hundred ms. That
+	// justifies a second copy elsewhere, not a penalty.
+	minTimeoutEpochGap = 450 * time.Millisecond
+
+	minCarrierPenalty = 2 * time.Second
+	maxCarrierPenalty = 16 * time.Second
 )
 
 // retransmitTimeout doubles from the third attempt on. The second attempt runs
@@ -1490,8 +1505,31 @@ const (
 // path whose real delay exceeds the first timeout is refilled with duplicates
 // of data it is still delivering.
 func retransmitTimeout(rtt time.Duration, attempts int) time.Duration {
-	rto := max(500*time.Millisecond, 4*rtt)
+	rto := max(minRetransmitTimeout, 4*rtt)
 	return min(maxRetransmitTimeout, rto<<min(max(attempts-2, 0), 5))
+}
+
+// penalizeLocked doubles the pause while a Carrier keeps failing soon after it
+// is used again; every retry puts live requests on it. When most Carriers have
+// trouble the whole route is slow, and idle Carriers would only slow it more.
+func (s *Session) penalizeLocked(c *carrier, now time.Time) {
+	recent := func(p *carrier) bool {
+		return !p.penaltyUntil.IsZero() && now.Sub(p.penaltyUntil) <= max(10*time.Second, p.penaltySpan)
+	}
+	others, troubled := 0, 0
+	for _, p := range s.paths {
+		if p != c && p.active {
+			others++
+			if recent(p) {
+				troubled++
+			}
+		}
+	}
+	if !recent(c) || 2*troubled >= others {
+		c.penaltySpan = 0
+	}
+	c.penaltySpan = min(maxCarrierPenalty, max(minCarrierPenalty, 2*c.penaltySpan))
+	c.penaltyUntil = now.Add(c.penaltySpan)
 }
 
 func (s *Session) sweepLocked(now time.Time) {
@@ -1527,7 +1565,7 @@ func (s *Session) sweepLocked(now time.Time) {
 					// multi-Stream startup burst. Count at most one timeout epoch per
 					// RTO/2 and require two epochs without intervening DATA progress
 					// before removing a Carrier from scheduling.
-					epochGap := max(100*time.Millisecond, rto/2)
+					epochGap := max(minTimeoutEpochGap, rto/2)
 					newEpoch := c.lastTimeoutAt.IsZero() || now.Sub(c.lastTimeoutAt) >= epochGap
 					if newEpoch {
 						c.timeoutStreak++
@@ -1542,7 +1580,7 @@ func (s *Session) sweepLocked(now time.Time) {
 						c.budget = max(initialPathBudget, c.flightBudget()/2)
 						c.startupDone = true
 						c.lastError = "repeated delivery timeout; temporarily deprioritized"
-						c.penaltyUntil = now.Add(2 * time.Second)
+						s.penalizeLocked(c, now)
 						c.timeoutStreak = 1
 						s.schedulerFailureLocked(c, "delivery_timeout", now)
 					}

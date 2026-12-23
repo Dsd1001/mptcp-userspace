@@ -74,7 +74,7 @@ func weightedAdaptiveTargetBudget(c *carrier, configuredRate float64, now time.T
 	base = min(time.Second, max(time.Millisecond, base))
 	rate := configuredRate
 	if c.deliverySamples >= 3 && c.goodput >= 65536 {
-		rate = min(rate, max(.70*configuredRate, c.goodput))
+		rate = min(rate, max(c.rateFloor()*configuredRate, c.goodput))
 	}
 	factor := 1.65 // startup: enough propagation flight before valid feedback
 	if c.deliverySamples >= 2 {

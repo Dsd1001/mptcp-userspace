@@ -197,6 +197,7 @@ type Server struct {
 	schedulerDefault                     SchedulerMode
 	mu                                   sync.Mutex
 	sessions                             map[sessionID]*Session
+	relays                               *relayShare
 	handshakes                           map[net.Conn]bool
 	sources                              map[string]*handshakeSource
 	admissionAccepted, admissionRejected uint64
@@ -233,7 +234,7 @@ func NewServerWithScheduler(ctx context.Context, token, backend string, maxSessi
 		return nil, err
 	}
 	child, cancel := context.WithCancel(ctx)
-	return &Server{ctx: child, cancel: cancel, key: key, backend: backend, maxSessions: maxSessions, schedulerDefault: mode, sessions: make(map[sessionID]*Session), handshakes: make(map[net.Conn]bool)}, nil
+	return &Server{ctx: child, cancel: cancel, key: key, backend: backend, maxSessions: maxSessions, schedulerDefault: mode, relays: newRelayShare(), sessions: make(map[sessionID]*Session), handshakes: make(map[net.Conn]bool)}, nil
 }
 
 func (srv *Server) session(id sessionID) *Session {
@@ -429,6 +430,7 @@ func (srv *Server) attach(c net.Conn) error {
 			handler = srv.openProductBackend
 		}
 		s = newSession(srv.ctx, h.id, true, handler, serverMode)
+		s.relays = srv.relays
 		s.productMux = productMux
 		srv.sessions[h.id] = s
 		srv.handshakeOutcomeLocked("session_created")
