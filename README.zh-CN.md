@@ -2,12 +2,12 @@
 
 MPTCP Userspace 是一套运行在 macOS / Linux 上的**应用层多路径传输系统**。它把多条普通 TCP 连接组织成一个经过认证的 **MPX/4 Protocol Version 4 Stable** Session，在 Session 内承载多个应用 Stream，并在路径变慢、丢包或断开时支持跨 Carrier 重传与 reinjection。
 
-当前正式版：**v1.1.8**
+当前正式版：**v2.0.0**
 协议源：**MPX/4 `protocol-v4.0.0`**（`44f587fd279ed2238b070dd68114c76822353f4d`）
 
 它**不是内核 MPTCP**，也**不是 QUIC**。Relay 只负责透明转发 Carrier 字节，不需要 MPX Transport Key；认证、加密、Stream 状态、Flow Control、Scheduler 与可靠数据重注入都发生在 Client 与 Landing 两个 MPX 端点之间。
 
-[English](README.md) · [文档索引](docs/README.zh-CN.md) · [v1.1.8 Release](https://github.com/Dsd1001/mptcp-userspace/releases/tag/v1.1.8) · [MPX/4 协议仓库](https://github.com/Dsd1001/MPX-4)
+[English](README.md) · [文档索引](docs/README.zh-CN.md) · [v2.0.0 Release](https://github.com/Dsd1001/mptcp-userspace/releases/tag/v2.0.0) · [MPX/4 协议仓库](https://github.com/Dsd1001/MPX-4)
 
 ## 推荐生产拓扑
 
@@ -15,12 +15,12 @@ MPTCP Userspace 是一套运行在 macOS / Linux 上的**应用层多路径传�
 应用程序
    |
    v
-MPTCP Desk / Linux Client
+MPTCP Desk / Linux Client（每个落地一个本地端口）
    |
-   | 多条普通 TCP Carrier
-   +--------> Relay A --+
-   +--------> Relay B --+--> Landing --> Backend TCP/UDP
-   +--------> Relay C --+
+   | 一条共享隧道，每台 Relay 一条 TCP Carrier
+   +--------> Relay A --+                  +--> 出口本机服务
+   +--------> Relay B --+--> 隧道 Landing --+--> 落地 B（IP 或域名）
+   +--------> Relay C --+                  +--> 落地 C（IP 或域名）
 ```
 
 ### 强烈推荐的拥塞控制基线
@@ -38,38 +38,28 @@ MPTCP Desk / Linux Client
 
 | 组件 | 作用 |
 | --- | --- |
-| **MPTCP Desk** | macOS / Windows Userspace GUI Client，支持本地/远端配置、诊断、后台恢复、Sparkle 更新和可选远程设备管理。 |
+| **MPTCP Desk** | macOS / Windows Userspace GUI Client，一条共享隧道，支持远端落地、本地落地、诊断、后台恢复、签名更新和可选远程设备管理。 |
 | **Linux Client** | 无 GUI Client，与 MPTCP Desk 共用同一套 MPX/4 Go Engine。 |
 | **Relay** | Client 与 Landing 之间的普通 TCP 转发节点，不是 MPX 端点，不持有 Transport Key。 |
-| **Landing** | MPX/4 Server 端点，终止 Carrier Session，并把 Stream 转发给 backend。 |
+| **Landing** | MPX/4 Server 端点，终止 Carrier Session，作为隧道出口把 Stream 转发到各个落地。 |
 | **Provisioning** | 可选的 HTTPS 配置和远程管理服务，管理隧道、落地与设备。 |
 
-## v1.1.2 的核心变化
+## v2.0.0 的核心变化
 
-- **Queue-aware Admission**：发送端默认限制每个 Session 的未调度 DATA，32 MiB 软目标，大流约 28 MiB 后等待，给新 Stream 留出首包容量。
-- **可回退**：环境变量 MPX_QUEUE_ADMISSION_MIB=0 关闭新版队列控制；16/32/64 可用于对照测试。保留原来的 Peer WINDOW、128 MiB Session Credit、重传账本。
-- **macOS 只有 Userspace**：删除内核 MPTCP 切换、系统聚合开关及系统授权操作；旧 Native 配置不会被悄悄转换，必须手动配置 MPX/4 Transport Key。
-- **版本统一**：macOS、Windows、Linux Client、Landing、Provisioning 均为 v1.1.2；Keychain Broker v1 仍冻结。
-- 六条 92 Mbps 模拟 Relay、150 Stream 的对照测试通过，但暂未完成生产 WAN A/B，不承诺提升带宽。
+- **共享隧道**：一台设备只建一个 Session，由隧道出口转发到所有落地，不再每个落地各建一套连接。
+- **分开下发**：Provisioning 分别下发隧道和落地，落地支持域名。
+- **本地落地**：设备可以自己添加落地，只保存在本机。
+- **与 1.x 不兼容**：客户端、Landing、Provisioning 要一起使用 2.0。
 
-## v1.1.1 的流控变化
+完整内容见 [v2.0.0 更新说明](docs/userspace/RELEASE-2.0.0.zh-CN.md)，设计见 [共享隧道](docs/userspace/TUNNEL-2.0.0.zh-CN.md)。
 
-v1.1.1 保留 v1.1.0 的多 Stream 并发数据面重构，同时简化发送侧 Flow Control：
-
-- 对端发布的 `STREAM_WINDOW` 和 `SESSION_WINDOW` 成为发送许可的权威来源；
-- 历史 `txUsed` / `txGrowth` 继续保留为诊断账本，但不再形成第二套 128 MiB 发送 admission；
-- 继续保留本地 pending frame/byte、receiver memory、Carrier flight/budget 等资源硬保护。
-
-MPX/4 Stable wire 语义没有变化。当前实现主要边界为：
+## 实现边界
 
 - 最多 **8 条 active Carrier**；
 - 最多 **2048 个 Stream**；
 - 单个 STREAM_DATA 最大 **32 KiB**；
 - 单 Stream 最大 receive window **16 MiB**；
-- Session receive-credit **128 MiB**；
-- physical receive-buffer accounting **128 MiB**；
-- DATA pending-byte pool **1 GiB**；
-- Session-wide Transmission ID 与跨 Carrier retransmission/reinjection。
+- Session window 最大 **96 MiB**。
 
 Carrier ID 的协议编号空间并不是只有 8 个；8 是当前实现的本地同时 active Carrier 上限。
 
@@ -88,46 +78,18 @@ Scheduler 是端点本地策略，不是 MPX/4 Stable Core 的 wire 协商 ID。
 
 应用 TCP 通过 MPX/4 Stream 运行在认证后的 TCP Carrier 上。
 
-UDP 有两种产品路径：
-
-- **Native UDP**：独立的认证 MPU/1 数据面；
-- **UoT**：把 UDP payload 放入已有的认证 TCP Carrier Session。
-
-因此 Landing=CUBIC / Relay=BBR 主要影响 TCP Carrier、UoT 和普通 backend TCP socket；Native UDP 不受 Linux TCP congestion control 控制。
+UDP 使用 **UoT**：UDP payload 放入同一条认证隧道，落地的 TCP 和 UDP 使用同一个地址。2.0 不再使用独立的 Native UDP 数据面。
 
 ## 快速开始
 
-1. 下载 v1.1.1 Release，并校验 `MPTCP-Userspace-1.1.1-SHA256SUMS`。
-2. 安装 Landing，配置 backend、Transport Key、Scheduler 和 `max_sessions`。
-3. **把 Landing 设置为 CUBIC。**
-4. 配置各 Relay 转发到 Landing，并**把 Relay 设置为 BBR**。
-5. 在 MPTCP Desk 或 Linux Client 创建本地 Profile，或者使用 Provisioning URL。
-6. 启动后确认多条 Carrier 已连接，再做真实业务测试。
+1. 下载 v2.0.0 Release，并校验 `MPTCP-Userspace-2.0.0-SHA256SUMS`。
+2. 部署 Provisioning，创建隧道，填写 Relay，再添加落地。
+3. 部署隧道 Landing，填写出口同步地址，并**设置为 CUBIC**。
+4. 配置各 Relay 转发到隧道 Landing，并**设置为 BBR**。
+5. 在 MPTCP Desk 或 Linux Client 填写隧道和落地两个同步地址。
+6. 启动后确认线路在线，再做真实业务测试。
 
 详细步骤见 [快速开始](docs/guides/QUICKSTART.zh-CN.md)。
-
-## v1.1.1 发布文件
-
-```text
-MPTCP-Desk-1.1.1-universal.dmg
-mptcp-client-linux-amd64
-mptcp-client-linux-arm64
-mptcp-landing
-mptcp-landing-linux-arm64
-mpx-provision
-mpx-provision-linux-arm64
-MPTCP-Userspace-1.1.1-SHA256SUMS
-MPTCP-Userspace-1.1.1-source.tar.gz
-MPTCP-Userspace-1.1.1-release.tar.gz
-PROVENANCE.json
-TESTS.json
-RUNTIME.json
-CAPACITY.json
-SCHEDULER-MODES.json
-ACCEPTANCE.md
-```
-
-v1.1.1 完成了 correctness / build / concurrency 回归，但发布时没有重新宣称新的物理 WAN 吞吐或 capacity 基准。因此生产环境仍需要在真实 Relay/Landing 链路上验证性能。
 
 ## 文档入口
 
@@ -142,14 +104,14 @@ v1.1.1 完成了 correctness / build / concurrency 回归，但发布时没有�
 - [Scheduler 模式](docs/userspace/SCHEDULER-MODES.md)
 - [Linux Client](docs/userspace/LINUX-CLIENT.md)
 - [Provisioning](docs/userspace/PROVISIONING.md)
-- [v1.1.1 Release Notes](docs/userspace/RELEASE.zh-CN.md)
+- [v2.0.0 更新说明](docs/userspace/RELEASE-2.0.0.zh-CN.md)
 
 旧的 MPX/3、0.7.x 和 pre-Stable 文档只保留用于实现考古，不再作为当前部署指南。
 
 ## 安全边界
 
 - 64 位十六进制 Transport Key 是敏感凭据；
-- 完整 Provisioning URL 是 bearer credential；
+- 完整的隧道、落地、出口同步地址都是 bearer credential；
 - 非 loopback Provisioning 必须使用 HTTPS；
 - 不要把 Transport Key、Authorization header 或完整 secret URL 写进公开日志；
 - Landing 私有配置文件必须为 `0600`/`0400`，或者通过受管理的 systemd credential 路径提供。

@@ -1,6 +1,6 @@
-# MPTCP Userspace documentation — v1.1.1
+# MPTCP Userspace documentation — v2.0.0
 
-This directory documents the current **MPTCP Userspace v1.1.1 / MPX/4 Protocol Version 4 Stable** implementation.
+This directory documents the current **MPTCP Userspace v2.0.0 / MPX/4 Protocol Version 4 Stable** implementation.
 
 ## Start here
 
@@ -22,22 +22,23 @@ This directory documents the current **MPTCP Userspace v1.1.1 / MPX/4 Protocol V
 
 - [MPX/4 implementation profile](userspace/PROTOCOL.md)
 - [Scheduler modes](userspace/SCHEDULER-MODES.md)
-- [v1.1.1 flow-control model](userspace/ADAPTIVE-FLOW-CONTROL.md)
+- [Flow-control model](userspace/ADAPTIVE-FLOW-CONTROL.md)
 - [Delivery and release artifacts](userspace/DELIVERY.md)
 - [Validation scope](userspace/VALIDATION.md)
-- [v1.1.1 release notes](userspace/RELEASE.zh-CN.md)
+- [Shared tunnel design (Chinese)](userspace/TUNNEL-2.0.0.zh-CN.md)
+- [v2.0.0 release notes](userspace/RELEASE-2.0.0.md)
 
 ## Historical documents
 
-The following files are retained for implementation archaeology only. They do **not** describe the current v1.1.1 behavior:
+The following files are retained for implementation archaeology only. They do **not** describe the current v2.0.0 behavior:
 
 - `CREDIT-ADMISSION-0.7.1.md`
 - `MPX3-CREDIT.md`
 - `REV2-SHARED-CREDIT.md`
-- `RELEASE-0.10.1.zh-CN.md`
+- `RELEASE-0.10.1.zh-CN.md`, `RELEASE.zh-CN.md`
 
-When a historical document conflicts with current source or the current documents above, v1.1.1 source and current documents win.
+When a historical document conflicts with current source or the current documents above, v2.0.0 source and current documents win.
 
 ## Production TCP baseline
 
-For the current architecture, use **CUBIC on Landing** and **BBR on Relay** as the first production baseline. This is host tuning, not an MPX/4 protocol requirement. Native UDP is unaffected by TCP congestion-control selection.
+For the current architecture, use **CUBIC on Landing** and **BBR on Relay** as the first production baseline. This is host tuning, not an MPX/4 protocol requirement.

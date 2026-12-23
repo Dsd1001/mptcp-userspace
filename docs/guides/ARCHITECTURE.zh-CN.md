@@ -1,5 +1,7 @@
 # MPTCP Userspace v1.1.1 架构
 
+> 本文写于 1.1.1。2.0 改为一条共享隧道，原来的 Profile、Bundle 和 Native UDP 不再使用，见 [TUNNEL-2.0.0.zh-CN.md](../userspace/TUNNEL-2.0.0.zh-CN.md)。传输层内容仍然适用。
+
 ## 1. 系统边界
 
 MPTCP Userspace 是应用层 multipath transport，不创建内核 MPTCP socket。

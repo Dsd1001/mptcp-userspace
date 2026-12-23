@@ -1,5 +1,7 @@
 # MPTCP Userspace v1.1.1 故障排查
 
+> 本文写于 1.1.1。2.0 改为一条共享隧道，原来的 Profile、Bundle 和 Native UDP 不再使用，见 [TUNNEL-2.0.0.zh-CN.md](../userspace/TUNNEL-2.0.0.zh-CN.md)。传输层内容仍然适用。
+
 排障原则：先确认版本和网络基线，再从 Client → Relay → Landing → Backend 分层定位。
 
 ## 1. 先确认版本

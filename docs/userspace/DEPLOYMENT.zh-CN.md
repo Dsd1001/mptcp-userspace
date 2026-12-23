@@ -1,8 +1,8 @@
-# MPTCP Userspace v1.1.1 部署、升级与回滚
+# MPTCP Userspace v2.0.0 部署、升级与回滚
 
 > 2.0 使用一条共享隧道，部署顺序见 [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md)，Provision 见 [PROVISIONING.md](PROVISIONING.md)。
 
-本文面向生产环境的 **v1.1.1 / MPX/4 Protocol Version 4 Stable**。
+本文面向生产环境的 **v2.0.0 / MPX/4 Protocol Version 4 Stable**。
 
 ## 1. 生产基线
 
@@ -19,17 +19,17 @@
 
 ## 2. 发布文件与校验
 
-v1.1.1 常用资产：
+v2.0.0 常用资产：
 
 ```text
-MPTCP-Desk-1.1.1-universal.dmg
+MPTCP-Desk-2.0.0-universal.dmg
 mptcp-client-linux-amd64
 mptcp-client-linux-arm64
 mptcp-landing
 mptcp-landing-linux-arm64
 mpx-provision
 mpx-provision-linux-arm64
-MPTCP-Userspace-1.1.1-SHA256SUMS
+MPTCP-Userspace-2.0.0-SHA256SUMS
 PROVENANCE.json
 TESTS.json
 RUNTIME.json
@@ -42,15 +42,14 @@ ACCEPTANCE.md
 
 ## 3. Landing
 
-Landing schema 1 字段包括：
+隧道 Landing 使用 `schema_version: 2`，只接受 2.0 客户端，不读取 1.x 配置。字段包括：
 
-- `listen_tcp` / `listen_udp`；
-- `backend_tcp` / `backend_udp`；
-- `udp_enabled`；
-- `uot_enabled`；
-- `transport_key`；
-- `max_sessions`（1–16）；
+- `listen`；
+- `provision_url`（出口同步地址），或者 `transport_key` 加 `routes`；
+- `max_sessions`：每台设备占一个；
 - `scheduler_mode`。
+
+从 1.x 迁移时请用新端口另外部署，不要直接替换正在使用的 1.x Landing。
 
 私有配置必须为 `0600`/`0400` 普通文件，或者使用受管理的 systemd credential 路径。
 
@@ -160,7 +159,7 @@ MPTCP Desk 支持：
 
 ### 6.1 Keychain Broker
 
-v1.1.1 继续复用冻结的 `MPTCPKeychainBroker` v1。Broker 与主 App 本体分离，更新主 App 不应重新生成或替换 Broker 身份。
+2.0.0 继续复用冻结的 `MPTCPKeychainBroker` v1。Broker 与主 App 本体分离，更新主 App 不应重新生成或替换 Broker 身份。
 
 ## 7. Linux Client
 
@@ -226,7 +225,7 @@ Relay qdisc -> fq (recommended)
 
 ## 12. 性能变更原则
 
-v1.1.1 发布时没有重新做物理 WAN throughput promotion。因此生产调优应采用单变量 A/B：
+2.0.0 发布时没有重新做物理 WAN throughput promotion。因此生产调优应采用单变量 A/B：
 
 1. 先固定 Landing=CUBIC、Relay=BBR；
 2. 再测业务；
