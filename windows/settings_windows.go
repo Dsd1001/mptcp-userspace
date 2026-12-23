@@ -30,37 +30,23 @@ var (
 )
 
 type diskSettings struct {
-	ConfigurationSource     string       `json:"configuration_source"`
-	Profile                 LocalProfile `json:"profile"`
-	TransportKeyCipher      string       `json:"transport_key_cipher,omitempty"`
-	ProvisioningCipher      string       `json:"provisioning_cipher,omitempty"`
-	ManagedCacheCipher      string       `json:"managed_cache_cipher,omitempty"`
-	SelectedProfileIDs      []string     `json:"selected_profile_ids,omitempty"`
-	BackgroundResident      bool         `json:"background_resident"`
-	DesiredRunning          bool         `json:"desired_running"`
-	AutomaticUpdates        bool         `json:"automatic_updates"`
-	RemoteEnabled           bool         `json:"remote_enabled"`
-	RemoteServer            string       `json:"remote_server,omitempty"`
-	RemoteCredentialCipher  string       `json:"remote_credential_cipher,omitempty"`
-	RemoteRevision          uint64       `json:"remote_revision,omitempty"`
-	RemoteRestartGeneration uint64       `json:"remote_restart_generation,omitempty"`
-	RemoteSyncGeneration    uint64       `json:"remote_sync_generation,omitempty"`
-	RemoteUpdateGeneration  uint64       `json:"remote_update_generation,omitempty"`
+	ProvisioningCipher      string   `json:"provisioning_cipher,omitempty"`
+	TunnelCipher            string   `json:"tunnel_cipher,omitempty"`
+	DisabledRoutes          []string `json:"disabled_routes,omitempty"`
+	BackgroundResident      bool     `json:"background_resident"`
+	DesiredRunning          bool     `json:"desired_running"`
+	AutomaticUpdates        bool     `json:"automatic_updates"`
+	RemoteEnabled           bool     `json:"remote_enabled"`
+	RemoteServer            string   `json:"remote_server,omitempty"`
+	RemoteCredentialCipher  string   `json:"remote_credential_cipher,omitempty"`
+	RemoteRevision          uint64   `json:"remote_revision,omitempty"`
+	RemoteRestartGeneration uint64   `json:"remote_restart_generation,omitempty"`
+	RemoteSyncGeneration    uint64   `json:"remote_sync_generation,omitempty"`
+	RemoteUpdateGeneration  uint64   `json:"remote_update_generation,omitempty"`
 }
 
 func defaultSettings() diskSettings {
-	return diskSettings{
-		ConfigurationSource: "local",
-		Profile: LocalProfile{
-			ListenPort:    1081,
-			TCPEnabled:    true,
-			UDPEnabled:    false,
-			UOTEnabled:    false,
-			SchedulerMode: "auto",
-			Relays:        []Relay{{Port: 24001}, {Port: 24001}},
-		},
-		AutomaticUpdates: true,
-	}
+	return diskSettings{AutomaticUpdates: true}
 }
 
 func settingsDir() (string, error) {
@@ -98,18 +84,6 @@ func loadSettings() (diskSettings, error) {
 	}
 	if err := json.Unmarshal(data, &s); err != nil {
 		return defaultSettings(), err
-	}
-	if s.ConfigurationSource != "local" && s.ConfigurationSource != "managed" {
-		s.ConfigurationSource = "local"
-	}
-	if s.Profile.ListenPort == 0 {
-		s.Profile.ListenPort = 1081
-	}
-	if s.Profile.SchedulerMode == "" {
-		s.Profile.SchedulerMode = "auto"
-	}
-	if len(s.Profile.Relays) == 0 {
-		s.Profile.Relays = []Relay{{Port: 24001}, {Port: 24001}}
 	}
 	return s, nil
 }

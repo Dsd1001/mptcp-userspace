@@ -272,7 +272,13 @@ func (a *app) validateDeviceAssignment(kind, id string) error {
 		}
 		return nil
 	}
-	return errors.New("assignment_type must be profile, bundle or empty")
+	if kind == "tunnel" {
+		if _, ok := a.tunnels.get(id); !ok {
+			return errors.New("assigned tunnel does not exist")
+		}
+		return nil
+	}
+	return errors.New("assignment_type must be tunnel, profile, bundle or empty")
 }
 
 func (s *deviceStore) create(name, assignmentType, assignmentID, desiredState string) (adminDevice, error) {
@@ -614,6 +620,10 @@ func (a *app) assignmentURL(r *http.Request, rec deviceRecord) string {
 				path = "/v1/bundle/" + b.APIAlias + "/" + b.Token
 			}
 			return a.baseURL(r) + path
+		}
+	case "tunnel":
+		if t, ok := a.tunnels.get(rec.AssignmentID); ok {
+			return a.tunnelURL(r, t)
 		}
 	}
 	return ""

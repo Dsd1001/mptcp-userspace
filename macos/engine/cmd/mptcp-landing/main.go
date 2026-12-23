@@ -55,8 +55,26 @@ func (t *terminal) configure(c Config) (Config, error) {
 	if c.Listen, err = t.line("隧道监听", c.Listen); err != nil {
 		return c, err
 	}
-	if c.Routes, err = t.routes(c.Routes); err != nil {
+	url, err := t.line("Provision 出口同步地址（填 - 改为手动填写密钥和目的地）", c.ProvisionURL)
+	if err != nil {
 		return c, err
+	}
+	if url == "-" {
+		url = ""
+	}
+	if c.ProvisionURL = url; url != "" {
+		c.TransportKey, c.Routes = "", nil
+	} else {
+		if c.TransportKey == "" {
+			fresh, err := defaultConfig()
+			if err != nil {
+				return c, err
+			}
+			c.TransportKey, c.Routes = fresh.TransportKey, fresh.Routes
+		}
+		if c.Routes, err = t.routes(c.Routes); err != nil {
+			return c, err
+		}
 	}
 	defaultScheduler := c.SchedulerMode
 	if defaultScheduler == "" {
@@ -70,16 +88,18 @@ func (t *terminal) configure(c Config) (Config, error) {
 		return c, err
 	}
 	c.SchedulerMode = scheduler
-	key, err := t.line("传输密钥：回车保留；new 生成新密钥；或粘贴 64 位十六进制（输入可在终端显示）", "")
-	if err != nil {
-		return c, err
-	}
-	if key == "new" {
-		if c.TransportKey, err = multipath.NewKey(); err != nil {
+	if c.ProvisionURL == "" {
+		key, err := t.line("传输密钥：回车保留；new 生成新密钥；或粘贴 64 位十六进制（输入可在终端显示）", "")
+		if err != nil {
 			return c, err
 		}
-	} else if key != "" {
-		c.TransportKey = key
+		if key == "new" {
+			if c.TransportKey, err = multipath.NewKey(); err != nil {
+				return c, err
+			}
+		} else if key != "" {
+			c.TransportKey = key
+		}
 	}
 	sessions, err := t.line("最多同时在线的设备数", strconv.Itoa(c.MaxSessions))
 	if err != nil {
@@ -94,7 +114,7 @@ func (t *terminal) configure(c Config) (Config, error) {
 func (t *terminal) routes(routes []Route) ([]Route, error) {
 	routes = append([]Route(nil), routes...)
 	for {
-		fmt.Fprintln(t.out, "当前目的地：")
+		fmt.Fprintln(t.out, "当前目的地（地址可以是 IP 或域名）：")
 		for _, r := range routes {
 			udp := r.UDP
 			if udp == "" {
@@ -110,7 +130,7 @@ func (t *terminal) routes(routes []Route) ([]Route, error) {
 		name := strings.TrimPrefix(fields[0], "-")
 		remove := name != fields[0]
 		if remove != (len(fields) == 1) || len(fields) > 3 {
-			fmt.Fprintln(t.out, "格式不对，例如：hkt 203.0.113.8:8443 203.0.113.8:8443")
+			fmt.Fprintln(t.out, "格式不对，例如：hkt hkt.example.com:8443 hkt.example.com:8443")
 			continue
 		}
 		kept := routes[:0]
@@ -303,20 +323,30 @@ func doctor(ctx context.Context, m *manager, c Config, out io.Writer) error {
 	fmt.Fprintf(out, "版本 %s；主机 %s/%s；配置有效；传输密钥已隐藏。\n", multipath.Version, runtime.GOOS, runtime.GOARCH)
 	fmt.Fprintln(out, "2.0 只接受 2.0 客户端。检查不修改防火墙、路由或其他服务。")
 	var failures []error
+	if c.ProvisionURL != "" {
+		e, err := fetchExit(ctx, c)
+		if err != nil {
+			fmt.Fprintf(out, "Provision 同步失败：%v\n", err)
+			failures = append(failures, err)
+		} else {
+			fmt.Fprintf(out, "Provision 同步正常，版本 %s，%d 个目的地。\n", e.Revision, len(e.Routes))
+		}
+		c.Routes = e.Routes
+	}
 	for _, r := range c.Routes {
 		started := time.Now()
 		probe, cancel := context.WithTimeout(ctx, 3*time.Second)
 		backend, err := multipath.PlainDial(probe, r.TCP)
 		cancel()
 		if err != nil {
-			fmt.Fprintf(out, "目的地 %s（%s）不可连接：%v\n", r.Name, r.TCP, err)
-			failures = append(failures, fmt.Errorf("目的地 %s: %w", r.Name, err))
+			fmt.Fprintf(out, "目的地 %s（%s）不可连接：%v\n", r.label(), r.TCP, err)
+			failures = append(failures, fmt.Errorf("目的地 %s: %w", r.label(), err))
 			continue
 		}
 		backend.Close()
-		fmt.Fprintf(out, "目的地 %s（%s）可连接，用时 %.1f 毫秒。\n", r.Name, r.TCP, time.Since(started).Seconds()*1000)
+		fmt.Fprintf(out, "目的地 %s（%s）可连接，用时 %.1f 毫秒。\n", r.label(), r.TCP, time.Since(started).Seconds()*1000)
 		if r.UDP != "" {
-			fmt.Fprintf(out, "目的地 %s 的 UDP（%s）需要实际请求才能验证。\n", r.Name, r.UDP)
+			fmt.Fprintf(out, "目的地 %s 的 UDP（%s）需要实际请求才能验证。\n", r.label(), r.UDP)
 		}
 	}
 	if m.active() {

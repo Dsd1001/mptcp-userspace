@@ -19,7 +19,7 @@ func TestTunnelConfigRoundTripAndRejections(t *testing.T) {
 		"no routes":      func(c *Config) { c.Routes = nil },
 		"duplicate":      func(c *Config) { c.Routes = append(c.Routes, c.Routes[0]) },
 		"bad name":       func(c *Config) { c.Routes[0].Name = "HKT 1" },
-		"host name":      func(c *Config) { c.Routes[0].TCP = "example.com:443" },
+		"bare host":      func(c *Config) { c.Routes[0].TCP = "example" },
 		"unspecified":    func(c *Config) { c.Routes[0].TCP = "0.0.0.0:443" },
 		"bad UDP":        func(c *Config) { c.Routes[0].UDP = "127.0.0.1" },
 		"loop":           func(c *Config) { c.Routes[0].TCP = "127.0.0.1:24001" },
@@ -44,14 +44,14 @@ func TestConfigureRoutes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	input := "0.0.0.0:8849\nhkt 203.0.113.8:8443\nhkbn 127.0.0.1:20000 127.0.0.1:20000\n-local\nbad\n\n\n\n\n"
+	input := "0.0.0.0:8849\n\nhkt hkt.example.com:8443\nhkbn 127.0.0.1:20000 127.0.0.1:20000\n-local\nbad\n\n\n\n\n"
 	var out bytes.Buffer
 	term := terminal{reader: bufio.NewReader(strings.NewReader(input)), out: &out}
 	got, err := term.configure(c)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Listen != "0.0.0.0:8849" || len(got.Routes) != 2 || got.Routes[0] != (Route{Name: "hkt", TCP: "203.0.113.8:8443"}) || got.Routes[1].UDP != "127.0.0.1:20000" || got.TransportKey != c.TransportKey {
+	if got.Listen != "0.0.0.0:8849" || len(got.Routes) != 2 || got.Routes[0] != (Route{Name: "hkt", TCP: "hkt.example.com:8443"}) || got.Routes[1].UDP != "127.0.0.1:20000" || got.TransportKey != c.TransportKey {
 		t.Fatalf("configured %+v", got.Routes)
 	}
 }

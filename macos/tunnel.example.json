@@ -1,0 +1,19 @@
+{
+  "schema_version": 4,
+  "kind": "tunnel",
+  "name": "示例隧道",
+  "tunnel": {
+    "transport_key": "REPLACE_WITH_64_HEX_CHARACTERS_FROM_THE_TUNNEL_LANDING",
+    "scheduler_mode": "weighted",
+    "relays": [
+      {"host": "192.0.2.10", "port": 24001, "download_mbps": 94},
+      {"host": "198.51.100.20", "port": 24001, "download_mbps": 94}
+    ]
+  },
+  "landings": {
+    "entries": [
+      {"route": "local", "name": "隧道出口本机", "listen_port": 1081, "udp": true},
+      {"route": "other", "name": "另一个落地", "listen_port": 1082}
+    ]
+  }
+}

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 )
@@ -139,10 +140,94 @@ func TestTunnelServerRejectsOtherClientsAndRoutes(t *testing.T) {
 		s.Close()
 		t.Fatal("a client without named routes was accepted")
 	}
-	for _, r := range [][]Route{nil, {{Name: "A", TCP: "127.0.0.1:1"}}, {{Name: "a"}}, {{Name: "a", TCP: "x"}}, {{Name: "a", TCP: "127.0.0.1:1"}, {Name: "a", TCP: "127.0.0.1:2"}}} {
+	for _, r := range [][]Route{{{Name: "A", TCP: "127.0.0.1:1"}}, {{Name: "a"}}, {{Name: "a", TCP: "x"}}, {{Name: "a", TCP: "127.0.0.1:1"}, {Name: "a", TCP: "127.0.0.1:2"}}} {
 		if srv, err := NewTunnelServer(context.Background(), testToken, r, 1, SchedulerAuto); err == nil {
 			srv.Close()
 			t.Fatalf("invalid routes accepted: %+v", r)
+		}
+	}
+}
+
+// A domain is resolved by the Landing, follows an address change for new
+// connections, and survives a resolver that stops answering.
+func TestTunnelDomainRoute(t *testing.T) {
+	_, port, _ := net.SplitHostPort(echoTCP(t, "A:"))
+	second, err := net.Listen("tcp", "127.0.0.2:"+port)
+	if err != nil {
+		t.Skip("needs a second loopback address")
+	}
+	defer second.Close()
+	go func() {
+		for {
+			c, err := second.Accept()
+			if err != nil {
+				return
+			}
+			go func() { io.WriteString(c, "B:"); io.Copy(c, c); c.Close() }()
+		}
+	}()
+	answer := make(chan []netip.Addr, 8)
+	old := lookupTarget
+	defer func() { lookupTarget = old }()
+	lookupTarget = func(context.Context, string) ([]netip.Addr, error) {
+		select {
+		case a := <-answer:
+			return a, nil
+		default:
+			return nil, errors.New("resolver down")
+		}
+	}
+	answer <- []netip.Addr{netip.MustParseAddr("127.0.0.1")}
+	srv, s, _ := tunnelPair(t, Route{Name: "d", TCP: "echo.example.com:" + port})
+	get := func() string {
+		st, err := s.OpenRoute(context.Background(), "d")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer st.Close()
+		st.SetDeadline(time.Now().Add(3 * time.Second))
+		st.Write([]byte("x"))
+		st.CloseWrite()
+		b, _ := io.ReadAll(st)
+		return string(b)
+	}
+	if got := get(); got != "A:x" {
+		t.Fatalf("first address: %q", got)
+	}
+	r := srv.route("d")
+	r.refresh(context.Background(), 0) // fails, keeps the answer
+	if got := get(); got != "A:x" {
+		t.Fatalf("after a failed lookup: %q", got)
+	}
+	answer <- []netip.Addr{netip.MustParseAddr("127.0.0.2")}
+	r.refresh(context.Background(), 0)
+	if got := get(); got != "B:x" {
+		t.Fatalf("after the address changed: %q", got)
+	}
+	// Same table entry survives an unrelated update; a removed one is refused.
+	if err := srv.SetRoutes([]Route{r.config, {Name: "other", TCP: "127.0.0.1:1"}}); err != nil || srv.route("d") != r {
+		t.Fatalf("unchanged route was replaced: %v", err)
+	}
+	if err := srv.SetRoutes([]Route{{Name: "d", TCP: "bad"}}); err == nil || srv.route("d") != r {
+		t.Fatal("an invalid table was applied")
+	}
+	if err := srv.SetRoutes(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := get(); got != "" {
+		t.Fatalf("removed route still answers: %q", got)
+	}
+}
+
+func TestValidDestination(t *testing.T) {
+	for _, a := range []string{"1.2.3.4:80", "[2001:db8::1]:80", "hkt.example.com:8443", "a_b.example.co:1", "localhost:80"} {
+		if err := ValidDestination(a); err != nil {
+			t.Errorf("%s: %v", a, err)
+		}
+	}
+	for _, a := range []string{"", "1.2.3.4", "0.0.0.0:80", "224.0.0.1:80", "1.2.3:80", "example.com:0", "example.com:99999", "http://example.com:80", "exa mple.com:80", "-a.com:80"} {
+		if ValidDestination(a) == nil {
+			t.Errorf("%q accepted", a)
 		}
 	}
 }

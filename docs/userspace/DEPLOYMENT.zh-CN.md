@@ -1,5 +1,7 @@
 # MPTCP Userspace v1.1.1 部署、升级与回滚
 
+> 2.0 使用一条共享隧道，配置和升级步骤见 [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md)。本文其余的 Profile / Bundle 内容只适用于 1.x。
+
 本文面向生产环境的 **v1.1.1 / MPX/4 Protocol Version 4 Stable**。
 
 ## 1. 生产基线
@@ -164,32 +166,9 @@ v1.1.1 继续复用冻结的 `MPTCPKeychainBroker` v1。Broker 与主 App 本体
 
 ## 7. Linux Client
 
-常用命令：
+见 [LINUX-CLIENT.md](LINUX-CLIENT.md)。
 
-```text
-version
-doctor-userspace
-validate
-run
-validate-bundle
-run-bundle
-validate-managed
-run-managed
-```
-
-managed URL 建议从 `0600` 文件/stdin 传入，避免出现在 shell history 或进程参数中。
-
-## 8. Parallel Bundle
-
-Parallel 模式分两层错误：
-
-**启动前本地错误**：重复/占用 `listen_port` 等会使整组在启动前失败。
-
-**运行中远端错误**：某个 Profile 连接/认证失败或运行中退出，只重建该 Profile；其它健康 Profile 继续工作。
-
-退避：1s → 2s → 5s → 10s → 30s → 之后每 30s。成功进入 listening 后清零。即使全部 Profile 暂时 down，supervisor 仍保持运行。
-
-## 9. Scheduler 部署建议
+## 8. Scheduler 部署建议
 
 - Auto：默认起点；
 - Aggregate：希望多路径更积极并发；

@@ -1,6 +1,6 @@
 # MPTCP Desk for Windows
 
-Windows Client 与 macOS MPTCP Desk 共用同一套 MPX/4 Userspace Engine，但 **Windows 只支持 `userspace_multipath`**：没有 Native/内核 MPTCP fallback，也不会在 UI、Profile 或运行时暴露该模式。
+Windows Client 与 macOS MPTCP Desk 共用同一套 MPX/4 Userspace Engine，但 **Windows 只支持 `userspace_multipath`**：没有 Native/内核 MPTCP fallback，也不会在界面或运行时暴露该模式。
 
 ## 用途
 
@@ -26,12 +26,11 @@ MPTCP Desk for Windows
 
 - MPX/4 Protocol Version 4 Stable；
 - Auto / Aggregate / Protect / Weighted；
-- TCP、Native UDP、UoT；
-- 2–8 Relay；
-- 本地 Profile；
-- Provisioning Profile/Bundle 与 opaque `v/n/d` 加密响应；
+- TCP、UDP；
+- 1–8 Relay；
+- 共享隧道，每个落地一个本地端口，可单独停用；
+- Provision 设备同步地址或导入配置文件，运行中每分钟检查更新；
 - Last Known Good；
-- parallel Bundle Profile 独立重连；
 - 路径 RTT/Goodput/queue/outstanding/role 诊断；
 - Stream/Window/Credit 资源诊断；
 - 后台常驻与异常恢复；
@@ -79,20 +78,10 @@ GitHub Actions 的 `Windows Client` workflow 也会生成相同的测试安装�
 
 最重要的边界是：Windows Desk 本身不抢系统代理，也不改路由。它只监听 loopback。
 
-例如 Profile 配置 `listen_port=1081` 后，其它代理软件把对应上游/转发目标设置为：
+例如某个落地的本地端口是 1081，其它代理软件把对应上游/转发目标设置为：
 
 ```text
 127.0.0.1:1081
 ```
 
-如果使用 Parallel Bundle，则每个 Profile 继续拥有自己独立的 `listen_port`。
-
-## Native MPTCP
-
-Windows 版本明确不支持：
-
-```text
-mode = native_mptcp
-```
-
-共享 Provisioning Bundle 中如果同时存在 macOS-only Native Profile 和 Userspace Profile，Windows GUI 会自动隐藏 Native Profile，只保留 Windows 可运行的 Userspace Profile。如果 Bundle 中完全没有 Userspace Profile，则同步直接报错。
+整体设计见 `docs/userspace/TUNNEL-2.0.0.zh-CN.md`。

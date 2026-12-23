@@ -404,13 +404,7 @@ extension Model {
             if !remoteDeviceID.isEmpty {
                 UserDefaults.standard.set(syncGeneration, forKey: "remote-control-sync." + remoteDeviceID)
             }
-            if remoteConfigurationSelected && !provisioningURL.isEmpty {
-                if running || busy {
-                    scheduleProvisioningBackgroundRefresh(after: 0.1, reason: "远程管理请求配置同步")
-                } else if !provisioningSyncing {
-                    syncProvisioning()
-                }
-            }
+            if provisioned { syncProvisioning() }
         }
 
         let updateGeneration = desired.update_generation ?? 0
@@ -441,13 +435,18 @@ extension Model {
     @MainActor
     func remoteDeviceReport() -> RemoteDeviceReport {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        var landings: [String:String] = [:]
+        for entry in enabledEntries {
+            let live = entryStatus[entry.route]
+            landings[entry.label] = !running ? status : live == nil ? "正在打开" : (live?.last_error ?? "").isEmpty ? "运行中" : live!.last_error!
+        }
         return RemoteDeviceReport(
             app_version: version,
             running: running,
             status: status,
-            config_revision: provisioningRevision,
-            bundle_id: provisioningBundleID,
-            profile_status: provisioningRuntimeStatus,
+            config_revision: config?.revision ?? "",
+            bundle_id: config?.id ?? "",
+            profile_status: landings,
             update_status: AppUpdater.shared.status,
             last_error: problem ?? "",
             restart_generation: remoteRestartGeneration,

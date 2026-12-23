@@ -5,7 +5,7 @@ ARG TARGETARCH=amd64
 ARG VERSION=dev
 ARG SOURCE_ID=unbound
 COPY go.mod ./
-COPY main.go ./
+COPY *.go ./
 COPY web ./web
 RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -buildvcs=false -ldflags="-s -w -buildid= -X main.Version=${VERSION} -X main.SourceID=${SOURCE_ID}" -o /out/mpx-provision .
 

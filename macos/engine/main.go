@@ -2,26 +2,17 @@ package main
 
 import (
 	"context"
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
-	"net"
-	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
-	"strings"
+	"reflect"
 	"sync"
 	"time"
 
 	"mptcp-desktop/engine/multipath"
+	"mptcp-desktop/engine/provision"
 )
 
 type Relay struct {
@@ -85,112 +76,25 @@ type ManagedInput struct {
 	Entries []string `json:"entries,omitempty"`
 }
 
-func validateProvisioningURL(raw string) (*url.URL, error) {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil || u.Fragment != "" {
-		return nil, errors.New("Provisioning URL 必须是没有 userinfo/fragment 的绝对 URL")
-	}
-	host := u.Hostname()
-	ip := net.ParseIP(host)
-	loopback := host == "localhost" || (ip != nil && ip.IsLoopback())
-	if u.Scheme != "https" && !(u.Scheme == "http" && loopback) {
-		return nil, errors.New("远程 Provisioning URL 必须使用 HTTPS；HTTP 仅允许 localhost/loopback")
-	}
-	return u, nil
-}
-
-func readManagedInput(reader io.Reader) (ManagedInput, error) {
+func readManagedInput(data []byte) (ManagedInput, error) {
 	var in ManagedInput
-	if err := decodeStrict(reader, 16<<10, &in); err != nil {
+	if err := multipath.DecodeStrictJSON(data, &in); err != nil {
 		return in, err
 	}
-	_, err := validateProvisioningURL(in.URL)
+	_, err := provision.ValidateURL(in.URL)
 	return in, err
 }
 
-type managedEncryptedEnvelope struct {
-	Version int    `json:"v"`
-	Nonce   string `json:"n"`
-	Data    string `json:"d"`
-}
-
-func decryptManagedEnvelope(data []byte, u *url.URL) ([]byte, error) {
-	var envelope managedEncryptedEnvelope
-	if err := json.Unmarshal(data, &envelope); err != nil || envelope.Version == 0 || envelope.Nonce == "" || envelope.Data == "" {
-		return data, nil
-	}
-	if envelope.Version != 1 {
-		return nil, errors.New("Provisioning 加密封装版本不受支持")
-	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	if len(parts) == 0 {
-		return nil, errors.New("Provisioning 加密响应缺少 API Secret")
-	}
-	token := parts[len(parts)-1]
-	raw, err := hex.DecodeString(token)
-	if err != nil || len(raw) != 32 {
-		return nil, errors.New("Provisioning 加密响应需要有效的 API Secret")
-	}
-	mac := hmac.New(sha256.New, raw)
-	_, _ = mac.Write([]byte("mpx-provision-config-envelope-v1"))
-	key := mac.Sum(nil)
-	nonce, err := base64.RawURLEncoding.DecodeString(envelope.Nonce)
+func fetchManaged(ctx context.Context, m ManagedInput) (TunnelConfig, error) {
+	data, err := provision.Fetch(ctx, m.URL)
 	if err != nil {
-		return nil, errors.New("Provisioning 加密 nonce 无效")
+		return TunnelConfig{}, err
 	}
-	sealed, err := base64.RawURLEncoding.DecodeString(envelope.Data)
-	if err != nil {
-		return nil, errors.New("Provisioning 加密 data 无效")
-	}
-	block, err := aes.NewCipher(key)
-	if err != nil {
-		return nil, err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return nil, err
-	}
-	plain, err := gcm.Open(nil, nonce, sealed, []byte("mpx-provision-envelope-v1"))
-	if err != nil {
-		return nil, errors.New("Provisioning 配置解密失败")
-	}
-	return plain, nil
-}
-
-func fetchManaged(ctx context.Context, rawURL string) (TunnelConfig, error) {
-	var c TunnelConfig
-	u, err := validateProvisioningURL(rawURL)
+	c, err := readTunnel(data)
 	if err != nil {
 		return c, err
 	}
-	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
-		return errors.New("Provisioning API redirects are disabled")
-	}}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
-	if err != nil {
-		return c, err
-	}
-	req.Header.Set("Accept", "application/json")
-	req.Header.Set("Cache-Control", "no-store")
-	resp, err := client.Do(req)
-	if err != nil {
-		return c, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return c, fmt.Errorf("Provisioning API HTTP %d", resp.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTunnelConfig+1))
-	if err != nil {
-		return c, err
-	}
-	if len(data) == 0 || len(data) > maxTunnelConfig {
-		return c, errors.New("Provisioning API 响应为空或过大")
-	}
-	if data, err = decryptManagedEnvelope(data, u); err != nil {
-		return c, err
-	}
-	return readTunnel(strings.NewReader(string(data)))
+	return c.selectEntries(m.Entries)
 }
 
 func main() {
@@ -217,36 +121,125 @@ func run(ctx context.Context, args []string, in io.Reader) error {
 		}
 		emit(Event{Kind: "ready", Message: userspaceEnvironmentMessage()})
 		return nil
-	case "run", "validate":
-		c, err := readTunnel(in)
-		if err == nil {
-			c, err = c.selectEntries(args)
+	}
+	d := json.NewDecoder(in)
+	next := func() (json.RawMessage, error) {
+		var raw json.RawMessage
+		err := d.Decode(&raw)
+		return raw, err
+	}
+	read := func() (TunnelConfig, error) {
+		raw, err := next()
+		if err != nil {
+			return TunnelConfig{}, err
 		}
+		c, err := readTunnel(raw)
+		if err != nil {
+			return c, err
+		}
+		return c.selectEntries(args)
+	}
+	switch command {
+	case "validate":
+		if _, err := read(); err != nil {
+			return err
+		}
+		emit(Event{Kind: "valid", Message: "隧道配置有效"})
+		return nil
+	case "run":
+		c, err := read()
 		if err != nil {
 			return err
 		}
-		if command == "validate" {
-			emit(Event{Kind: "valid", Message: "隧道配置有效"})
-			return nil
-		}
-		return runTunnel(ctx, c)
+		updates := make(chan TunnelConfig)
+		// Every further document on standard input replaces the configuration.
+		go func() {
+			for {
+				c, err := read()
+				if err == nil {
+					updates <- c
+					continue
+				}
+				if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
+					return
+				}
+				emit(Event{Kind: "config_rejected", Message: err.Error()})
+				var syntax *json.SyntaxError
+				if errors.As(err, &syntax) || errors.Is(err, io.ErrUnexpectedEOF) {
+					return // the stream can no longer be followed
+				}
+			}
+		}()
+		return runTunnel(ctx, c, updates)
 	case "run-managed", "validate-managed":
-		m, err := readManagedInput(in)
+		raw, err := next()
 		if err != nil {
 			return err
 		}
-		c, err := fetchManaged(ctx, m.URL)
-		if err == nil {
-			c, err = c.selectEntries(m.Entries)
-		}
+		m, err := readManagedInput(raw)
 		if err != nil {
 			return err
 		}
-		if command == "validate-managed" {
-			emit(Event{Kind: "valid", Message: "远端隧道配置有效"})
-			return nil
+		if command == "run-managed" {
+			return runManaged(ctx, m)
 		}
-		return runTunnel(ctx, c)
+		if _, err = fetchManaged(ctx, m); err != nil {
+			return err
+		}
+		emit(Event{Kind: "valid", Message: "远端隧道配置有效"})
+		return nil
 	}
 	return errors.New("usage: mptcp-client version | doctor | run [entry...] | validate [entry...] | run-managed | validate-managed (JSON on stdin)")
+}
+
+const managedEvery = time.Minute
+
+// runManaged keeps following the Provisioning server. A failed check leaves
+// the running configuration as it is.
+func runManaged(ctx context.Context, m ManagedInput) error {
+	var c TunnelConfig
+	for delay := time.Second; ; delay = min(30*time.Second, 2*delay) {
+		var err error
+		if c, err = fetchManaged(ctx, m); err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		emit(Event{Kind: "reconnecting", Message: err.Error(), RetryAfterSeconds: int(delay / time.Second)})
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
+		}
+	}
+	updates := make(chan TunnelConfig)
+	go func() {
+		ticker := time.NewTicker(managedEvery)
+		defer ticker.Stop()
+		last := c
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+			next, err := fetchManaged(ctx, m)
+			if err != nil {
+				if ctx.Err() == nil {
+					emit(Event{Kind: "warning", Message: "检查配置更新失败：" + err.Error()})
+				}
+				continue
+			}
+			if reflect.DeepEqual(next, last) {
+				continue
+			}
+			last = next
+			select {
+			case <-ctx.Done():
+			case updates <- next:
+			}
+		}
+	}()
+	return runTunnel(ctx, c, updates)
 }

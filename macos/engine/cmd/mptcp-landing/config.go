@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,62 +9,93 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
-	"time"
+	"strings"
 
 	"mptcp-desktop/engine/multipath"
+	"mptcp-desktop/engine/provision"
 )
 
 const configSchema = 2
 
-// Config describes a tunnel Landing: one listener for every client, and the
-// destinations those clients may choose by name.
+// Config describes a tunnel Landing: one listener for every client. The key and
+// the destinations those clients may choose by name come either from this file
+// or, with ProvisionURL, from an MPX Provisioning server.
 type Config struct {
 	SchemaVersion int     `json:"schema_version"`
 	Listen        string  `json:"listen"`
-	TransportKey  string  `json:"transport_key"`
+	ProvisionURL  string  `json:"provision_url,omitempty"`
+	TransportKey  string  `json:"transport_key,omitempty"`
 	MaxSessions   int     `json:"max_sessions"`
 	SchedulerMode string  `json:"scheduler_mode,omitempty"`
-	Routes        []Route `json:"routes"`
+	Routes        []Route `json:"routes,omitempty"`
 }
 
-// Route maps a name to fixed TCP and, optionally, UDP addresses.
+// Route maps a name to a TCP and, optionally, a UDP destination, each
+// "IP:port" or "domain:port".
 type Route struct {
-	Name string `json:"name"`
-	TCP  string `json:"tcp"`
-	UDP  string `json:"udp,omitempty"`
+	Name  string `json:"name"`
+	Label string `json:"label,omitempty"`
+	TCP   string `json:"tcp"`
+	UDP   string `json:"udp,omitempty"`
 }
 
 func defaultConfig() (Config, error) {
 	key, err := multipath.NewKey()
-	return Config{SchemaVersion: configSchema, Listen: "0.0.0.0:24001", TransportKey: key, MaxSessions: 16, SchedulerMode: string(multipath.SchedulerAuto), Routes: []Route{{Name: "local", TCP: "127.0.0.1:8388", UDP: "127.0.0.1:8388"}}}, err
+	return Config{SchemaVersion: configSchema, Listen: "0.0.0.0:24001", TransportKey: key, MaxSessions: 32, SchedulerMode: string(multipath.SchedulerAuto), Routes: []Route{{Name: "local", TCP: "127.0.0.1:8388", UDP: "127.0.0.1:8388"}}}, err
 }
 
-func endpoint(address string, listen bool) error {
+func listenAddress(address string) error {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
 		return err
 	}
-	ip := net.ParseIP(host)
-	if ip == nil || ip.IsMulticast() || (!listen && ip.IsUnspecified()) {
-		return fmt.Errorf("地址必须为明确的单播 IP:port（监听地址可为 0.0.0.0）：%s", address)
+	if ip := net.ParseIP(host); ip == nil || ip.IsMulticast() {
+		return fmt.Errorf("监听地址必须为 IP:端口（可用 0.0.0.0）：%s", address)
 	}
-	n, err := strconv.Atoi(port)
-	minimum := 1
-	if listen {
-		minimum = 1024
-	}
-	if err != nil || n < minimum || n > 65535 {
-		return fmt.Errorf("端口不在 %d..65535：%s", minimum, address)
+	if n, err := strconv.Atoi(port); err != nil || n < 1024 || n > 65535 {
+		return fmt.Errorf("监听端口不在 1024..65535：%s", address)
 	}
 	return nil
+}
+
+func validateRoutes(routes []Route, listen string) error {
+	if len(routes) > 32 {
+		return errors.New("最多 32 个目的地")
+	}
+	listenHost, listenPort, _ := net.SplitHostPort(listen)
+	seen := map[string]bool{}
+	for _, r := range routes {
+		if !multipath.ValidRouteName(r.Name) || seen[r.Name] {
+			return fmt.Errorf("目的地名称 %q 无效或重复（小写字母、数字、-、_，最长 %d）", r.Name, multipath.MaxRouteName)
+		}
+		seen[r.Name] = true
+		if err := multipath.ValidDestination(r.TCP); err != nil {
+			return fmt.Errorf("目的地 %s 需要 IP:端口 或 域名:端口：%w", r.label(), err)
+		}
+		if r.UDP != "" {
+			if err := multipath.ValidDestination(r.UDP); err != nil {
+				return fmt.Errorf("目的地 %s 的 UDP 需要 IP:端口 或 域名:端口：%w", r.label(), err)
+			}
+		}
+		host, port, _ := net.SplitHostPort(r.TCP)
+		local := host == "localhost" || net.ParseIP(host).IsLoopback()
+		if port == listenPort && (host == listenHost || local && net.ParseIP(listenHost).IsUnspecified()) {
+			return fmt.Errorf("目的地 %s 指向本隧道自己的监听端口，会形成回环", r.label())
+		}
+	}
+	return nil
+}
+
+func (r Route) label() string {
+	if r.Label != "" {
+		return r.Label
+	}
+	return r.Name
 }
 
 func (c Config) validate() error {
 	if c.SchemaVersion != configSchema {
 		return errors.New("2.0 Landing 只接受 schema_version=2 的隧道配置；1.x 配置需要重新填写目的地")
-	}
-	if _, err := multipath.ParseKey(c.TransportKey); err != nil {
-		return err
 	}
 	if c.MaxSessions < 1 || c.MaxSessions > multipath.MaxServerSessions {
 		return fmt.Errorf("max_sessions 必须为 1..%d", multipath.MaxServerSessions)
@@ -73,33 +103,23 @@ func (c Config) validate() error {
 	if _, err := multipath.ParseSchedulerMode(c.SchedulerMode); err != nil {
 		return fmt.Errorf("scheduler_mode: %w", err)
 	}
-	if err := endpoint(c.Listen, true); err != nil {
+	if err := listenAddress(c.Listen); err != nil {
 		return err
 	}
-	if len(c.Routes) < 1 || len(c.Routes) > 32 {
-		return errors.New("需要 1-32 个目的地")
+	if c.ProvisionURL != "" {
+		if c.TransportKey != "" || len(c.Routes) > 0 {
+			return errors.New("使用 provision_url 时，密钥和目的地都由 Provision 下发，不能再写在本地")
+		}
+		_, err := provision.ValidateURL(c.ProvisionURL)
+		return err
 	}
-	listenHost, listenPort, _ := net.SplitHostPort(c.Listen)
-	seen := map[string]bool{}
-	for _, r := range c.Routes {
-		if !multipath.ValidRouteName(r.Name) || seen[r.Name] {
-			return fmt.Errorf("目的地名称 %q 无效或重复（小写字母、数字、-、_，最长 %d）", r.Name, multipath.MaxRouteName)
-		}
-		seen[r.Name] = true
-		if err := endpoint(r.TCP, false); err != nil {
-			return fmt.Errorf("目的地 %s: %w", r.Name, err)
-		}
-		if r.UDP != "" {
-			if err := endpoint(r.UDP, false); err != nil {
-				return fmt.Errorf("目的地 %s 的 UDP: %w", r.Name, err)
-			}
-		}
-		host, port, _ := net.SplitHostPort(r.TCP)
-		if port == listenPort && (host == listenHost || net.ParseIP(host).IsLoopback() && net.ParseIP(listenHost).IsUnspecified()) {
-			return fmt.Errorf("目的地 %s 指向本隧道自己的监听端口，会形成回环", r.Name)
-		}
+	if _, err := multipath.ParseKey(c.TransportKey); err != nil {
+		return err
 	}
-	return nil
+	if len(c.Routes) == 0 {
+		return errors.New("至少需要一个目的地")
+	}
+	return validateRoutes(c.Routes, c.Listen)
 }
 
 func decodeConfig(b []byte) (Config, error) {
@@ -141,68 +161,14 @@ func readConfig(path string) (Config, error) {
 }
 func configBytes(c Config) []byte { b, _ := json.MarshalIndent(c, "", "  "); return append(b, '\n') }
 func (c Config) redacted() Config {
-	c.TransportKey = "[已隐藏；使用 config --show-key 明确显示]"
+	const hidden = "[已隐藏；使用 config --show-key 明确显示]"
+	if c.TransportKey != "" {
+		c.TransportKey = hidden
+	}
+	if i := strings.LastIndex(c.ProvisionURL, "/"); i > 0 {
+		c.ProvisionURL = c.ProvisionURL[:i+1] + hidden
+	}
 	return c
-}
-
-func runServer(ctx context.Context, c Config, statusFile string, out io.Writer) error {
-	if err := c.validate(); err != nil {
-		return err
-	}
-	routes := make([]multipath.Route, len(c.Routes))
-	for i, r := range c.Routes {
-		routes[i] = multipath.Route{Name: r.Name, TCP: r.TCP, UDP: r.UDP}
-	}
-	srv, err := multipath.NewTunnelServer(ctx, c.TransportKey, routes, c.MaxSessions, multipath.SchedulerMode(c.SchedulerMode))
-	if err != nil {
-		return err
-	}
-	defer srv.Close()
-	listener, err := multipath.PlainListen(ctx, c.Listen)
-	if err != nil {
-		return err
-	}
-	defer listener.Close()
-	stopped := make(chan error, 1)
-	go func() { stopped <- srv.Serve(listener) }()
-	if err = notifyReady(); err != nil {
-		return err
-	}
-	mode, _ := multipath.ParseSchedulerMode(c.SchedulerMode)
-	fmt.Fprintf(out, "MPTCP Landing %s：隧道监听 %s；%d 个目的地；Scheduler=%s\n", multipath.Version, listener.Addr(), len(routes), mode)
-	started := time.Now()
-	ticker := time.NewTicker(2 * time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			srv.Close()
-			<-stopped
-			return nil
-		case err := <-stopped:
-			return err
-		case <-ticker.C:
-			if statusFile != "" {
-				status := struct {
-					Version       string                   `json:"version"`
-					SourceID      string                   `json:"source_id"`
-					WireProtocol  int                      `json:"wire_protocol"`
-					Admission     multipath.AdmissionStats `json:"admission"`
-					Updated       string                   `json:"updated"`
-					UptimeSeconds int64                    `json:"uptime_seconds"`
-					Routes        []multipath.RouteStats   `json:"routes"`
-					TCP           []multipath.Stats        `json:"tcp"`
-				}{Version: multipath.Version, SourceID: multipath.SourceID, WireProtocol: multipath.WireProtocol, Admission: srv.AdmissionSnapshot(), Updated: time.Now().UTC().Format(time.RFC3339), UptimeSeconds: int64(time.Since(started).Seconds()), Routes: srv.RouteSnapshots(), TCP: srv.Snapshots()}
-				b, e := json.MarshalIndent(status, "", "  ")
-				if e == nil {
-					e = atomicFile(statusFile, append(b, '\n'), 0600)
-				}
-				if e != nil {
-					fmt.Fprintf(out, "状态文件写入失败：%v\n", e)
-				}
-			}
-		}
-	}
 }
 
 func atomicFile(path string, data []byte, mode os.FileMode) error {

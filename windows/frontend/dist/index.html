@@ -13,7 +13,7 @@
         <div class="brand-mark">M</div>
         <div>
           <div class="brand-title">MPTCP Desk</div>
-          <div class="brand-subtitle">Windows · MPX/4 Userspace</div>
+          <div class="brand-subtitle">Windows · 共享隧道</div>
         </div>
       </div>
       <div class="top-actions">
@@ -25,106 +25,53 @@
     <main>
       <section class="hero card">
         <div class="hero-left">
-          <div class="eyebrow">应用层多路径转发</div>
+          <div class="eyebrow">隧道状态</div>
           <div class="hero-status-row">
             <span id="statusDot" class="status-dot idle"></span>
             <h1 id="statusText">读取状态…</h1>
           </div>
           <p id="problemText" class="problem hidden"></p>
-          <div id="localEndpoint" class="endpoint-pill">127.0.0.1:—</div>
-          <p class="muted hero-help">将 Windows 上的其它代理 App / 转发工具的上游指向这个本地 TCP/UDP 入口。Windows 版本只使用应用层 MPX/4，不包含内核 MPTCP fallback。</p>
+          <p id="tunnelLine" class="muted hero-help"></p>
         </div>
         <div class="hero-right">
-          <button id="copyEndpointBtn" class="button secondary">复制本地入口</button>
+          <button id="syncBtn" class="button secondary">同步配置</button>
           <button id="startStopBtn" class="button primary large">启动转发</button>
         </div>
       </section>
 
       <section class="stats-grid">
-        <div class="metric card"><span>逻辑连接</span><strong id="connectionsValue">0</strong></div>
+        <div class="metric card"><span>当前连接</span><strong id="connectionsValue">0</strong></div>
         <div class="metric card"><span>已发送</span><strong id="sentValue">0 B</strong></div>
         <div class="metric card"><span>已接收</span><strong id="receivedValue">0 B</strong></div>
-        <div class="metric card"><span>重传 / 丢弃</span><strong id="lossValue">0 / 0</strong></div>
+        <div class="metric card"><span>线路</span><strong id="pathsValue">—</strong></div>
       </section>
 
       <section class="card section-card">
-        <div class="section-heading">
-          <div>
-            <h2>配置</h2>
-            <p>和 macOS Desk 一样支持本地 Profile 与 Provisioning；Windows 仅接受 Userspace Profile。</p>
-          </div>
-          <div class="segmented" id="sourceSegment">
-            <button data-source="local" class="segment active">本地配置</button>
-            <button data-source="managed" class="segment">远端 Provisioning</button>
-          </div>
+        <div class="section-heading"><div><h2>落地</h2><p>每个落地对应一个本地端口，把其它代理软件的上游指向它。所有落地共用同一条隧道。</p></div></div>
+        <div id="entryList" class="managed-profiles"></div>
+      </section>
+
+      <section class="card section-card">
+        <div class="section-heading"><div><h2>配置来源</h2><p>填写 Provision「隧道」页的设备同步地址；没有 Provision 时可以导入配置文件。</p></div></div>
+        <div class="managed-url-row">
+          <label class="field grow"><span>同步地址</span><input id="provisioningURL" type="password" autocomplete="off" placeholder="粘贴完整地址" /><small id="managedEndpointLabel">尚未配置</small></label>
+          <button id="saveProvisioningBtn" class="button primary">保存并同步</button>
         </div>
-
-        <div id="localConfigPane">
-          <div class="form-grid two">
-            <label class="field">
-              <span>本地监听端口</span>
-              <input id="listenPort" type="number" min="1024" max="65535" />
-              <small>其它代理 App 使用 <code>127.0.0.1:端口</code></small>
-            </label>
-            <label class="field">
-              <span>Scheduler</span>
-              <select id="schedulerMode">
-                <option value="auto">Auto</option>
-                <option value="aggregate">Aggregate</option>
-                <option value="protect">Protect</option>
-                <option value="weighted">Weighted</option>
-              </select>
-              <small id="schedulerHint">通用自适应策略</small>
-            </label>
-          </div>
-
-          <div class="switch-row">
-            <label class="switch-line"><input id="tcpEnabled" type="checkbox" /><span>TCP</span><small>通过 MPX/4 Stream 转发</small></label>
-            <label class="switch-line"><input id="udpEnabled" type="checkbox" /><span>Native UDP</span><small>使用独立认证 UDP 数据面</small></label>
-            <label class="switch-line"><input id="uotEnabled" type="checkbox" /><span>UoT</span><small>UDP 复用 TCP Carrier Session</small></label>
-          </div>
-
-          <label class="field full">
-            <span>Transport Key</span>
-            <input id="transportKey" type="password" autocomplete="off" placeholder="已保存时可留空；输入新值会替换" />
-            <small id="transportKeyState">由 Windows DPAPI 加密保存，仅当前 Windows 用户可解密。</small>
-          </label>
-
-          <div class="subsection-heading">
-            <div><h3>Relay</h3><p>2–8 条 Carrier。Weighted 模式下填写每条路径的方向容量。</p></div>
-            <button id="addRelayBtn" class="button secondary compact">＋ 添加 Relay</button>
-          </div>
-          <div id="relayList" class="relay-list"></div>
-          <div class="form-actions"><button id="saveLocalBtn" class="button primary">保存本地配置</button></div>
-        </div>
-
-        <div id="managedConfigPane" class="hidden">
-          <div class="managed-url-row">
-            <label class="field grow">
-              <span>Provisioning API URL</span>
-              <input id="provisioningURL" type="password" autocomplete="off" placeholder="粘贴完整 secret URL" />
-              <small id="managedEndpointLabel">尚未配置</small>
-            </label>
-            <button id="saveProvisioningBtn" class="button secondary">保存</button>
-            <button id="syncProvisioningBtn" class="button primary">同步</button>
-          </div>
-          <div id="managedSummary" class="managed-summary empty">保存 Provisioning URL 后同步 Profile / Bundle。</div>
-          <div id="managedProfiles" class="managed-profiles"></div>
-          <div class="form-actions split">
-            <button id="clearProvisioningBtn" class="button danger-ghost">清除远端配置</button>
-            <button id="saveManagedSelectionBtn" class="button secondary">保存 Profile 选择</button>
-          </div>
+        <div id="managedSummary" class="managed-summary"></div>
+        <div class="form-actions split">
+          <button id="clearBtn" class="button danger-ghost">清除配置</button>
+          <button id="importBtn" class="button secondary">导入配置文件</button>
+          <input id="importFile" type="file" accept=".json,application/json" class="hidden" />
         </div>
       </section>
 
       <section class="card section-card">
         <div class="section-heading">
-          <div><h2>路径与运行状态</h2><p>实时查看 Scheduler、Carrier RTT、Goodput、队列、在途数据与路径角色。</p></div>
+          <div><h2>线路</h2><p>隧道经过的每台 Relay。</p></div>
           <span id="schedulerStatus" class="badge neutral">Scheduler —</span>
         </div>
-        <div id="bundleStatus" class="bundle-status hidden"></div>
         <div id="pathGroups"></div>
-        <div id="emptyPaths" class="empty-state">启动后会显示路径诊断。</div>
+        <div id="emptyPaths" class="empty-state">启动后显示每条线路的状态。</div>
       </section>
 
       <section class="detail-grid">
@@ -140,7 +87,7 @@
 
       <section class="card section-card">
         <div class="section-heading">
-          <div><h2>日志</h2><p>仅显示本机诊断消息，不输出 Transport Key 或完整 Provisioning Secret。</p></div>
+          <div><h2>日志</h2><p>仅显示本机诊断消息，不包含隧道密钥和同步地址。</p></div>
           <div class="row-actions">
             <button id="copyLogsBtn" class="button secondary compact">复制</button>
             <button id="clearLogsBtn" class="button secondary compact">清空</button>

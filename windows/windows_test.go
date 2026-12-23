@@ -16,57 +16,36 @@ import (
 	"testing"
 )
 
-func validWindowsProfile(id string) managedProfile {
-	key := strings.Repeat("11", 32)
-	return managedProfile{
-		SchemaVersion: 1,
-		ProfileID:     id,
-		Revision:      "r1",
-		DisplayName:   id,
-		Mode:          "userspace_multipath",
-		ListenPort:    1081,
-		SchedulerMode: "auto",
-		TCPEnabled:    true,
-		TransportKey:  key,
-		Relays:        []Relay{{Host: "192.0.2.1", Port: 24001}, {Host: "192.0.2.2", Port: 24002}},
+func testTunnelConfig() tunnelConfig {
+	var c tunnelConfig
+	c.SchemaVersion, c.Kind, c.Name = 4, "tunnel", "HK"
+	c.Tunnel.TransportKey, c.Tunnel.Revision = strings.Repeat("11", 32), "t1"
+	c.Tunnel.Relays = []Relay{{Host: "192.0.2.1", Port: 8849}}
+	c.Landings.Revision = "l2"
+	c.Landings.Entries = []landingEntry{{Route: "a", Name: "A", ListenPort: 1081}, {Route: "b", ListenPort: 1082, UDP: true}}
+	return c
+}
+
+func TestParseTunnelRejectsOldDocuments(t *testing.T) {
+	for _, text := range []string{"", "[]", `{"schema_version":1}`, `{"schema_version":2,"kind":"bundle"}`} {
+		if _, err := parseTunnel([]byte(text)); err == nil {
+			t.Errorf("%q accepted", text)
+		}
 	}
 }
 
-func TestManagedProfileRejectsNativeMPTCP(t *testing.T) {
-	p := validWindowsProfile("native")
-	p.Mode = "native_mptcp"
-	if err := p.validateWindows(); err == nil {
-		t.Fatal("Windows accepted native_mptcp")
-	}
-}
-
-func TestBundleFiltersMacNativeProfiles(t *testing.T) {
-	userspace := validWindowsProfile("win")
-	native := validWindowsProfile("mac")
-	native.Mode = "native_mptcp"
-	b := managedBundle{
-		SchemaVersion: 2,
-		Kind:          "bundle",
-		BundleID:      "mixed",
-		Revision:      "r1",
-		DisplayName:   "Mixed",
-		Mode:          "parallel",
-		Profiles:      []managedProfile{native, userspace},
-	}
-	if err := validateWindowsBundle(&b); err != nil {
+func TestEngineInputLeavesOutDisabledLandings(t *testing.T) {
+	c := testTunnelConfig()
+	raw, err := c.engineInput([]string{"a", "gone"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if len(b.Profiles) != 1 || b.Profiles[0].ProfileID != "win" || b.Profiles[0].Mode != "userspace_multipath" {
-		t.Fatalf("unexpected Windows filtered bundle: %+v", b.Profiles)
+	got, err := parseTunnel(raw)
+	if err != nil || len(got.Landings.Entries) != 1 || got.Landings.Entries[0].Route != "b" || !got.Landings.Entries[0].UDP {
+		t.Fatalf("%+v %v", got.Landings, err)
 	}
-}
-
-func TestBundleWithOnlyNativeProfilesIsRejected(t *testing.T) {
-	native := validWindowsProfile("mac")
-	native.Mode = "native_mptcp"
-	b := managedBundle{SchemaVersion: 2, Kind: "bundle", BundleID: "native-only", Revision: "r1", DisplayName: "Native", Mode: "single_select", Profiles: []managedProfile{native}}
-	if err := validateWindowsBundle(&b); err == nil {
-		t.Fatal("native-only bundle accepted on Windows")
+	if len(c.Landings.Entries) != 2 {
+		t.Fatal("the saved configuration was changed")
 	}
 }
 
@@ -103,8 +82,7 @@ func TestDPAPIRoundTrip(t *testing.T) {
 func TestProvisioningEncryptedEnvelope(t *testing.T) {
 	tokenBytes := bytesRepeat(0x23, 32)
 	token := hex.EncodeToString(tokenBytes)
-	profile := validWindowsProfile("encrypted")
-	payload, err := json.Marshal(profile)
+	payload, err := json.Marshal(testTunnelConfig())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -119,12 +97,12 @@ func TestProvisioningEncryptedEnvelope(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	doc, _, err := fetchManagedDocument(srv.URL + "/v1/config/" + token)
+	c, err := fetchTunnel(srv.URL + "/v1/tunnel/" + token)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if doc.Profile == nil || doc.Profile.ProfileID != "encrypted" || doc.Profile.Mode != "userspace_multipath" {
-		t.Fatalf("unexpected document: %+v", doc)
+	if c.Name != "HK" || len(c.Landings.Entries) != 2 {
+		t.Fatalf("unexpected document: %+v", c)
 	}
 }
 

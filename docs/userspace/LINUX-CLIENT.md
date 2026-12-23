@@ -1,94 +1,31 @@
-# Linux Client — MPTCP Userspace v1.1.1
+# Linux Client — MPTCP Userspace v2.0.0
 
-The headless Linux Client uses the same Go MPX/4 Protocol Version 4 Stable engine as MPTCP Desk.
+The headless Linux Client uses the same Go MPX/4 engine as MPTCP Desk. It keeps one shared tunnel and opens one local port per landing. See [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md) for the whole design. 2.0 does not work with 1.x Landings or Profiles.
 
-Published builds:
+Published builds are static `CGO_ENABLED=0` ELF binaries:
 
 ```text
 mptcp-client-linux-amd64
 mptcp-client-linux-arm64
 ```
 
-The release builds are static `CGO_ENABLED=0` ELF binaries.
-
 ## Commands
 
 ```text
 version
-doctor-userspace
-validate
-run
-validate-bundle [profile-id ...]
-run-bundle [profile-id ...]
+doctor
+validate [route ...]
+run [route ...]
 validate-managed
 run-managed
 ```
 
-`version` prints version, Source-ID and MPX protocol metadata.
+Configuration is read from stdin. Events are written to stdout as one JSON object per line.
 
-## Local Profile
-
-A local userspace Profile is read from stdin:
-
-```sh
-./mptcp-client-linux-amd64 validate < profile.json
-./mptcp-client-linux-amd64 run < profile.json
-```
-
-Example schema-3 Profile:
+## Managed configuration
 
 ```json
-{
-  "schema_version": 3,
-  "mode": "userspace_multipath",
-  "listen_port": 1081,
-  "tcp_enabled": true,
-  "udp_enabled": true,
-  "transport_key": "REPLACE_WITH_64_HEX_CHARACTERS",
-  "relays": [
-    {"host":"192.0.2.10","port":24001,"download_mbps":50.0},
-    {"host":"198.51.100.20","port":24001,"download_mbps":50.0}
-  ],
-  "scheduler_mode": "auto"
-}
-```
-
-The local listener is `127.0.0.1:<listen_port>`. The Client does not auto-assign that port.
-
-## Carrier count
-
-The current implementation accepts 1–8 active Carrier addresses for a userspace Session. Carrier IDs themselves use the larger MPX VarInt namespace.
-
-## Bundle
-
-A managed/local Bundle can run Profiles in either:
-
-- `single_select` mode;
-- `parallel` mode.
-
-For parallel mode, selected local listener ports must be unique and bindable. The Client performs an atomic local preflight before starting any selected child runtime.
-
-After preflight, Profile runtimes are isolated. One Profile can fail to connect/authenticate while other listeners remain available.
-
-## Automatic reconnect
-
-Each failed parallel Profile retries independently:
-
-```text
-1s -> 2s -> 5s -> 10s -> 30s -> every 30s
-```
-
-A successful listening state resets that Profile's backoff. An all-down parallel Bundle remains supervised and waits for recovery instead of exiting immediately.
-
-## Managed Provisioning
-
-`validate-managed` and `run-managed` read the control document from stdin so the bearer URL does not need to appear in process arguments:
-
-```json
-{
-  "url": "https://config.example.com/v1/bundle/<secret>",
-  "profile_ids": ["profile-a", "profile-b"]
-}
+{"url": "https://config.example.com/v1/tunnel/<secret>"}
 ```
 
 ```sh
@@ -96,9 +33,17 @@ A successful listening state resets that Profile's backoff. An all-down parallel
 ./mptcp-client-linux-amd64 run-managed < managed.json
 ```
 
-Remote URLs require HTTPS. Loopback HTTP is accepted for development. Redirects are rejected.
+`run-managed` checks for changes every 60 seconds. A changed landing affects only its own local port; a changed tunnel (Relays, key, scheduler) reconnects once. When a check fails the running configuration stays in use. The Linux Client keeps no copy on disk, so it needs the server once at start and keeps retrying until it answers.
 
-Treat the complete URL as a bearer credential. Persist it only in a restricted file such as mode `0600`.
+Add `"entries": ["<route>", ...]` to open only some landings.
+
+Remote URLs require HTTPS. Loopback HTTP is accepted for development. Redirects are rejected. Treat the complete URL as a password and keep the file at mode `0600`.
+
+## Local configuration
+
+`run` takes the tunnel document itself; `macos/tunnel.example.json` is an example. Each further document written to the same stdin replaces the running configuration. Closing stdin leaves the client running.
+
+One to eight Relays are supported. Local ports listen on `127.0.0.1` only.
 
 ## systemd example
 

@@ -111,18 +111,20 @@ cp "$BROKER_RESOURCE" "$APP/Contents/Resources/MPTCPKeychainBroker.v1.b64"
 xcrun swiftc "$ROOT/macos/Icon.swift" -module-cache-path /tmp/mptcp-swift-cache -o "$BUILD/icon-generator"
 "$BUILD/icon-generator" "$APPROOT/AppIcon.iconset"
 iconutil -c icns "$APPROOT/AppIcon.iconset" -o "$APP/Contents/Resources/AppIcon.icns"
-for name in README.zh-CN.md VALIDATION.md tcp-profile.example.json userspace-profile.example.json; do
+for name in README.zh-CN.md VALIDATION.md tunnel.example.json; do
     cp "$ROOT/macos/$name" "$APP/Contents/Resources/$name"
     cp "$ROOT/macos/$name" "$STAGE/$name"
 done
 mkdir -p "$APP/Contents/Resources/docs/userspace" "$STAGE/docs/userspace"
-for name in DEPLOYMENT.zh-CN.md PROTOCOL.md PROVISIONING.md VALIDATION.md ADAPTIVE-FLOW-CONTROL.md MPX3-CREDIT.md SCHEDULER-MODES.md REV2-SHARED-CREDIT.md; do
+for name in TUNNEL-2.0.0.zh-CN.md DEPLOYMENT.zh-CN.md PROTOCOL.md PROVISIONING.md VALIDATION.md ADAPTIVE-FLOW-CONTROL.md MPX3-CREDIT.md SCHEDULER-MODES.md REV2-SHARED-CREDIT.md; do
     cp "$ROOT/docs/userspace/$name" "$APP/Contents/Resources/docs/userspace/"
     cp "$ROOT/docs/userspace/$name" "$STAGE/docs/userspace/"
 done
 mkdir -p "$APP/Contents/Resources/Licenses"
 mv "$APP/Contents/Resources/Licenses-sparkle.tmp" "$APP/Contents/Resources/Licenses/sparkle.txt"
-cp -f "$("$GO" env GOROOT)/LICENSE" "$APP/Contents/Resources/Licenses/go.txt"
+GO_LICENSE="$("$GO" env GOROOT)/LICENSE"
+[[ -f "$GO_LICENSE" ]] || GO_LICENSE="$("$GO" env GOROOT)/../LICENSE" # Homebrew
+cp -f "$GO_LICENSE" "$APP/Contents/Resources/Licenses/go.txt"
 sign_target "$APP/Contents/Resources/mptcp-desktop-engine"
 case "$CODESIGN_STYLE" in
     adhoc) codesign --force --deep --sign - "$APP" ;;

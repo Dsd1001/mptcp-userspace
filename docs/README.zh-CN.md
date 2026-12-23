@@ -2,6 +2,10 @@
 
 本目录面向当前 **MPTCP Userspace v1.1.1 / MPX/4 Protocol Version 4 Stable**。
 
+## 2.0.0
+
+- [共享隧道：设计、配置与升级](userspace/TUNNEL-2.0.0.zh-CN.md)
+
 ## 推荐阅读顺序
 
 1. [快速开始](guides/QUICKSTART.zh-CN.md)

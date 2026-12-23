@@ -1,7 +1,5 @@
 package main
 
-import "time"
-
 type Relay struct {
 	Host         string   `json:"host"`
 	Port         int      `json:"port"`
@@ -9,111 +7,55 @@ type Relay struct {
 	UploadMbps   *float64 `json:"upload_mbps,omitempty"`
 }
 
-type LocalProfile struct {
-	ListenPort    int     `json:"listen_port"`
-	TCPEnabled    bool    `json:"tcp_enabled"`
-	UDPEnabled    bool    `json:"udp_enabled"`
-	UOTEnabled    bool    `json:"uot_enabled"`
-	SchedulerMode string  `json:"scheduler_mode"`
-	Relays        []Relay `json:"relays"`
-	TransportKey  string  `json:"transport_key,omitempty"`
+// EntryView is one landing as this device sees it.
+type EntryView struct {
+	Route      string `json:"route"`
+	Name       string `json:"name"`
+	ListenPort int    `json:"listen_port"`
+	UDP        bool   `json:"udp"`
+	Enabled    bool   `json:"enabled"`
 }
 
-type engineConfig struct {
-	SchemaVersion int     `json:"schema_version"`
-	Mode          string  `json:"mode"`
-	ListenPort    int     `json:"listen_port"`
-	TCPEnabled    bool    `json:"tcp_enabled"`
-	UDPEnabled    bool    `json:"udp_enabled"`
-	UOTEnabled    bool    `json:"uot_enabled,omitempty"`
-	SchedulerMode string  `json:"scheduler_mode"`
-	Relays        []Relay `json:"relays"`
-	TransportKey  string  `json:"transport_key"`
+type TunnelView struct {
+	Configured      bool        `json:"configured"`
+	Loaded          bool        `json:"loaded"`
+	DisplayEndpoint string      `json:"display_endpoint"`
+	Name            string      `json:"name"`
+	TunnelRevision  string      `json:"tunnel_revision"`
+	LandingRevision string      `json:"landing_revision"`
+	SchedulerMode   string      `json:"scheduler_mode"`
+	RelayCount      int         `json:"relay_count"`
+	FetchedAt       string      `json:"fetched_at"`
+	Status          string      `json:"status"`
+	Entries         []EntryView `json:"entries"`
 }
 
-type managedProfile struct {
-	SchemaVersion      int     `json:"schema_version"`
-	ProfileID          string  `json:"profile_id"`
-	Revision           string  `json:"revision"`
-	DisplayName        string  `json:"display_name"`
-	Mode               string  `json:"mode"`
-	ListenPort         int     `json:"listen_port"`
-	SchedulerMode      string  `json:"scheduler_mode,omitempty"`
-	TCPEnabled         bool    `json:"tcp_enabled"`
-	UDPEnabled         bool    `json:"udp_enabled"`
-	UOTEnabled         bool    `json:"uot_enabled,omitempty"`
-	BackgroundResident bool    `json:"background_resident"`
-	TransportKey       string  `json:"transport_key"`
-	Relays             []Relay `json:"relays"`
-}
-
-type managedBundle struct {
-	SchemaVersion int              `json:"schema_version"`
-	Kind          string           `json:"kind"`
-	BundleID      string           `json:"bundle_id"`
-	Revision      string           `json:"revision"`
-	DisplayName   string           `json:"display_name"`
-	Mode          string           `json:"mode"`
-	Profiles      []managedProfile `json:"profiles"`
-}
-
-type managedDocument struct {
-	Kind      string          `json:"kind"`
-	Profile   *managedProfile `json:"profile,omitempty"`
-	Bundle    *managedBundle  `json:"bundle,omitempty"`
-	FetchedAt time.Time       `json:"fetched_at"`
-	FromCache bool            `json:"from_cache"`
-}
-
-type ManagedProfileChoice struct {
-	ID                 string `json:"id"`
-	Name               string `json:"name"`
-	ListenPort         int    `json:"listen_port"`
-	SchedulerMode      string `json:"scheduler_mode"`
-	TCPEnabled         bool   `json:"tcp_enabled"`
-	UDPEnabled         bool   `json:"udp_enabled"`
-	UOTEnabled         bool   `json:"uot_enabled"`
-	BackgroundResident bool   `json:"background_resident"`
-}
-
-type ManagedSummary struct {
-	Configured      bool                   `json:"configured"`
-	DisplayEndpoint string                 `json:"display_endpoint"`
-	Kind            string                 `json:"kind"`
-	DisplayName     string                 `json:"display_name"`
-	Revision        string                 `json:"revision"`
-	BundleMode      string                 `json:"bundle_mode"`
-	Profiles        []ManagedProfileChoice `json:"profiles"`
-	SelectedIDs     []string               `json:"selected_ids"`
-	FetchedAt       string                 `json:"fetched_at"`
-	FromCache       bool                   `json:"from_cache"`
-	Status          string                 `json:"status"`
+// EntryStatus is what the engine reports for one local entry.
+type EntryStatus struct {
+	Route       string `json:"route"`
+	Name        string `json:"name"`
+	ListenPort  int    `json:"listen_port"`
+	Connections int64  `json:"connections"`
+	UDPFlows    int64  `json:"udp_flows,omitempty"`
+	Sent        uint64 `json:"sent"`
+	Received    uint64 `json:"received"`
+	Opened      uint64 `json:"opened"`
+	Failed      uint64 `json:"failed,omitempty"`
+	LastError   string `json:"last_error,omitempty"`
 }
 
 type SettingsView struct {
-	ConfigurationSource string       `json:"configuration_source"`
-	Profile             LocalProfile `json:"profile"`
-	TransportKeySet     bool         `json:"transport_key_set"`
-	BackgroundResident  bool         `json:"background_resident"`
-	AutomaticUpdates    bool         `json:"automatic_updates"`
-	RemoteEnabled       bool         `json:"remote_enabled"`
-	RemoteServer        string       `json:"remote_server"`
-	RemoteDeviceID      string       `json:"remote_device_id"`
+	BackgroundResident bool   `json:"background_resident"`
+	AutomaticUpdates   bool   `json:"automatic_updates"`
+	RemoteEnabled      bool   `json:"remote_enabled"`
+	RemoteServer       string `json:"remote_server"`
+	RemoteDeviceID     string `json:"remote_device_id"`
 }
 
 type EngineEvent struct {
 	Kind                    string           `json:"kind"`
 	Message                 string           `json:"message,omitempty"`
-	ProfileID               string           `json:"profile_id,omitempty"`
-	ProfileName             string           `json:"profile_name,omitempty"`
-	BundleID                string           `json:"bundle_id,omitempty"`
-	BundleName              string           `json:"bundle_name,omitempty"`
-	ListenPort              int              `json:"listen_port,omitempty"`
-	TotalProfiles           int              `json:"total_profiles,omitempty"`
-	ActiveProfiles          int              `json:"active_profiles,omitempty"`
-	ConnectingProfiles      int              `json:"connecting_profiles,omitempty"`
-	ReconnectingProfiles    int              `json:"reconnecting_profiles,omitempty"`
-	FailedProfiles          int              `json:"failed_profiles,omitempty"`
+	Entries                 []EntryStatus    `json:"entries,omitempty"`
 	RetryAfterSeconds       int              `json:"retry_after_seconds,omitempty"`
 	RetryAttempt            int              `json:"retry_attempt,omitempty"`
 	ConfiguredSchedulerMode string           `json:"configured_scheduler_mode,omitempty"`
@@ -123,7 +65,6 @@ type EngineEvent struct {
 	Connections             int64            `json:"connections,omitempty"`
 	Sent                    int64            `json:"sent,omitempty"`
 	Received                int64            `json:"received,omitempty"`
-	UDPConnections          int64            `json:"udp_connections,omitempty"`
 	Retransmits             uint64           `json:"retransmits,omitempty"`
 	Dropped                 uint64           `json:"dropped,omitempty"`
 	WindowWaits             uint64           `json:"window_waits,omitempty"`
@@ -194,20 +135,17 @@ type UpdateView struct {
 }
 
 type AppState struct {
-	Version        string                 `json:"version"`
-	Platform       string                 `json:"platform"`
-	Running        bool                   `json:"running"`
-	Busy           bool                   `json:"busy"`
-	DesiredRunning bool                   `json:"desired_running"`
-	Status         string                 `json:"status"`
-	Problem        string                 `json:"problem"`
-	Settings       SettingsView           `json:"settings"`
-	Managed        ManagedSummary         `json:"managed"`
-	Remote         RemoteView             `json:"remote"`
-	Update         UpdateView             `json:"update"`
-	Event          EngineEvent            `json:"event"`
-	ProfileStatus  map[string]string      `json:"profile_status"`
-	ProfileErrors  map[string]string      `json:"profile_errors"`
-	ProfileEvents  map[string]EngineEvent `json:"profile_events"`
-	Logs           []string               `json:"logs"`
+	Version        string       `json:"version"`
+	Platform       string       `json:"platform"`
+	Running        bool         `json:"running"`
+	Busy           bool         `json:"busy"`
+	DesiredRunning bool         `json:"desired_running"`
+	Status         string       `json:"status"`
+	Problem        string       `json:"problem"`
+	Settings       SettingsView `json:"settings"`
+	Tunnel         TunnelView   `json:"tunnel"`
+	Remote         RemoteView   `json:"remote"`
+	Update         UpdateView   `json:"update"`
+	Event          EngineEvent  `json:"event"`
+	Logs           []string     `json:"logs"`
 }

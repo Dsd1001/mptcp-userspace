@@ -4,8 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
+	"reflect"
 	"strconv"
 
 	"mptcp-desktop/engine/multipath"
@@ -18,18 +18,34 @@ const (
 	maxEntries      = 32
 )
 
-// TunnelConfig describes one tunnel: a single Session over all Relays to one
-// tunnel Landing, and the local entries that share it.
+// TunnelConfig has two independent parts: the tunnel every entry shares, and
+// the landings, one local entry each. Changing a landing never disturbs the
+// tunnel or the other entries.
 type TunnelConfig struct {
-	SchemaVersion int     `json:"schema_version"`
-	Kind          string  `json:"kind"`
-	ID            string  `json:"id,omitempty"`
-	Name          string  `json:"name,omitempty"`
+	SchemaVersion int      `json:"schema_version"`
+	Kind          string   `json:"kind"`
+	ID            string   `json:"id,omitempty"`
+	Name          string   `json:"name,omitempty"`
+	Tunnel        Tunnel   `json:"tunnel"`
+	Landings      Landings `json:"landings"`
+}
+
+type Tunnel struct {
 	Revision      string  `json:"revision,omitempty"`
 	TransportKey  string  `json:"transport_key"`
 	SchedulerMode string  `json:"scheduler_mode,omitempty"`
 	Relays        []Relay `json:"relays"`
-	Entries       []Entry `json:"entries"`
+}
+
+type Landings struct {
+	Revision string  `json:"revision,omitempty"`
+	Entries  []Entry `json:"entries"`
+}
+
+// same reports whether a running Session may stay as it is.
+func (c Tunnel) same(o Tunnel) bool {
+	c.Revision, o.Revision = "", ""
+	return reflect.DeepEqual(c, o)
 }
 
 // Entry is one local port. Route is the name the Landing knows; the address
@@ -50,23 +66,8 @@ func (e Entry) label() string {
 
 func (e Entry) address() string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(e.ListenPort)) }
 
-func decodeStrict(reader io.Reader, limit int64, out any) error {
-	data, err := io.ReadAll(io.LimitReader(reader, limit+1))
-	if err != nil {
-		return err
-	}
-	if int64(len(data)) > limit {
-		return errors.New("配置过大")
-	}
-	return multipath.DecodeStrictJSON(data, out)
-}
-
-func readTunnel(reader io.Reader) (TunnelConfig, error) {
+func readTunnel(data []byte) (TunnelConfig, error) {
 	var c TunnelConfig
-	data, err := io.ReadAll(io.LimitReader(reader, maxTunnelConfig+1))
-	if err != nil {
-		return c, err
-	}
 	if len(data) > maxTunnelConfig {
 		return c, errors.New("配置过大")
 	}
@@ -74,26 +75,26 @@ func readTunnel(reader io.Reader) (TunnelConfig, error) {
 		SchemaVersion int    `json:"schema_version"`
 		Kind          string `json:"kind"`
 	}
-	if err = json.Unmarshal(data, &header); err != nil {
+	if err := json.Unmarshal(data, &header); err != nil {
 		return c, fmt.Errorf("配置不是有效的 JSON：%w", err)
 	}
 	if header.SchemaVersion != tunnelSchema || header.Kind != tunnelKind {
 		return c, errors.New("2.0 只接受隧道配置（schema_version=4、kind=tunnel），1.x 的 Profile/Bundle 需要重新配置")
 	}
-	if err = multipath.DecodeStrictJSON(data, &c); err != nil {
+	if err := multipath.DecodeStrictJSON(data, &c); err != nil {
 		return c, err
 	}
 	return c, c.validate()
 }
 
-func (c TunnelConfig) scheduler() (multipath.SchedulerMode, error) {
+func (c Tunnel) scheduler() (multipath.SchedulerMode, error) {
 	if c.SchedulerMode == "" {
 		return multipath.SchedulerWeighted, nil
 	}
 	return multipath.ParseSchedulerMode(c.SchedulerMode)
 }
 
-func (c TunnelConfig) capacities() ([]multipath.PathCapacity, error) {
+func (c Tunnel) capacities() ([]multipath.PathCapacity, error) {
 	mode, err := c.scheduler()
 	if err != nil || mode != multipath.SchedulerWeighted {
 		return nil, err
@@ -118,17 +119,17 @@ func (c TunnelConfig) capacities() ([]multipath.PathCapacity, error) {
 }
 
 func (c TunnelConfig) validate() error {
-	if len(c.ID) > 128 || len(c.Name) > 128 || len(c.Revision) > 128 {
+	if len(c.ID) > 128 || len(c.Name) > 128 || len(c.Tunnel.Revision) > 128 || len(c.Landings.Revision) > 128 {
 		return errors.New("隧道标识、名称或版本过长")
 	}
-	if _, err := multipath.ParseKey(c.TransportKey); err != nil {
+	if _, err := multipath.ParseKey(c.Tunnel.TransportKey); err != nil {
 		return err
 	}
-	if len(c.Relays) < 1 || len(c.Relays) > multipath.MaxCarriers {
+	if len(c.Tunnel.Relays) < 1 || len(c.Tunnel.Relays) > multipath.MaxCarriers {
 		return fmt.Errorf("需要 1-%d 台 Relay", multipath.MaxCarriers)
 	}
 	relays := map[string]bool{}
-	for i, r := range c.Relays {
+	for i, r := range c.Tunnel.Relays {
 		ip := net.ParseIP(r.Host)
 		id := r.address()
 		if ip == nil || ip.To4() == nil || ip.IsUnspecified() || ip.IsMulticast() || r.Port < 1 || r.Port > 65535 {
@@ -139,14 +140,14 @@ func (c TunnelConfig) validate() error {
 		}
 		relays[id] = true
 	}
-	if _, err := c.capacities(); err != nil {
+	if _, err := c.Tunnel.capacities(); err != nil {
 		return err
 	}
-	if len(c.Entries) < 1 || len(c.Entries) > maxEntries {
-		return fmt.Errorf("需要 1-%d 个本地入口", maxEntries)
+	if len(c.Landings.Entries) > maxEntries {
+		return fmt.Errorf("最多 %d 个本地入口", maxEntries)
 	}
 	routes, ports := map[string]bool{}, map[int]bool{}
-	for _, e := range c.Entries {
+	for _, e := range c.Landings.Entries {
 		if !multipath.ValidRouteName(e.Route) || routes[e.Route] {
 			return fmt.Errorf("入口 %q 的目的地名称无效或重复（小写字母、数字、-、_，最长 %d）", e.Route, multipath.MaxRouteName)
 		}
@@ -173,7 +174,7 @@ func (c TunnelConfig) selectEntries(names []string) (TunnelConfig, error) {
 		want[n] = true
 	}
 	var out []Entry
-	for _, e := range c.Entries {
+	for _, e := range c.Landings.Entries {
 		if want[e.Route] {
 			out = append(out, e)
 			delete(want, e.Route)
@@ -182,7 +183,7 @@ func (c TunnelConfig) selectEntries(names []string) (TunnelConfig, error) {
 	for n := range want {
 		return c, fmt.Errorf("隧道没有入口 %q", n)
 	}
-	c.Entries = out
+	c.Landings.Entries = out
 	return c, nil
 }
 

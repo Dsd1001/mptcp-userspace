@@ -1,9 +1,9 @@
-# MPTCP Desk v1.1.8
+# MPTCP Desk v2.0.0
 
 MPTCP Desk 是 MPTCP Userspace 的 macOS GUI Client，当前使用 **MPX/4 Protocol Version 4 Stable**。
 
 ```text
-App Version:       1.1.8
+App Version:       2.0.0
 Protocol Release:  protocol-v4.0.0
 Protocol Source:   44f587fd279ed2238b070dd68114c76822353f4d
 Capability Rev:    8
@@ -11,26 +11,13 @@ Capability Rev:    8
 
 ## 配置来源
 
-首页区分：
+填写 Provision「隧道」页的设备同步地址，或导入配置文件（`tunnel.example.json`）。一台 Mac 只建立一条隧道，
+每个落地对应一个 `127.0.0.1` 端口，可以在首页单独停用。整体设计见 `docs/userspace/TUNNEL-2.0.0.zh-CN.md`。
 
-- 本地 Profile；
-- Provisioning Profile / Bundle。
+同步地址、导入的配置和远程管理凭据保存在钥匙串，不写入偏好设置或日志。上次同步的配置以加密形式缓存，Provision
+不可用时仍可启动。运行中每分钟检查一次更新：落地变化只影响该落地，隧道变化会重连一次。
 
-Transport Key、Provisioning URL 与 Remote Control credential 通过 Keychain/Broker 边界保护，不应写入普通偏好设置或公开日志。
-
-## Userspace Profile
-
-一份 Profile 包含：
-
-- 本地 `listen_port`；
-- TCP/UDP 开关；
-- Transport Key；
-- Relay 列表；
-- Auto / Aggregate / Protect / Weighted；
-- Weighted 可选方向容量；
-- 后台常驻等产品设置。
-
-当前实现最多 8 条 active Carrier。Carrier ID 的 wire namespace 本身使用更大的 MPX VarInt 空间。
+最多 8 台 Relay。2.0 不能使用 1.x 的 Profile / Bundle。
 
 ## Scheduler
 
@@ -49,31 +36,6 @@ Weighted 容量是 prior，不是固定百分比分流。实时 RTT、goodput、
 v1.1.1 以对端发布的 Stream/Session WINDOW 作为发送信用权威来源。历史 `txUsed` / `txGrowth` 只保留为兼容诊断账本，不再形成第二套 128 MiB send-admission。
 
 本地 pending frame/byte、Carrier flight/budget 与 receiver memory 等资源保护仍然有效。
-
-## Bundle 与自动恢复
-
-Bundle 支持 `single_select` 与 `parallel`。
-
-Parallel 模式下：
-
-- 启动前原子检查本地端口；
-- 某一 Profile 远端失败不会终止其它健康 Profile；
-- 失败 Profile 按 1s → 2s → 5s → 10s → 30s → 每 30s 重试；
-- 恢复 listening 后重置退避；
-- 全部暂时 down 时 supervisor 仍等待恢复。
-
-## Last Known Good
-
-首次远端同步成功后保存受保护的 LKG。App 启动、系统重启、睡眠唤醒恢复可以先从匹配缓存启动，再后台刷新 Provisioning。
-
-变更 Provisioning URL 后不会错误复用旧来源的 LKG。
-
-## UoT 与 Native UDP
-
-- Native UDP 使用独立认证 UDP 数据面；
-- UoT 把 UDP payload 复用到认证后的 TCP Carrier Session。
-
-两者不是同一数据面，延迟和底层拥塞控制行为也不同。
 
 ## 内置更新与远程管理
 

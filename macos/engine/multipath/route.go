@@ -4,9 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net"
 	"sort"
 	"sync/atomic"
+	"time"
 )
 
 // MaxRouteName bounds the route name carried at the start of a tunnel Stream.
@@ -23,8 +23,8 @@ var (
 	ErrRouteUnreachable = errors.New("the tunnel Landing cannot reach this route's destination")
 )
 
-// Route is one destination behind a tunnel Landing. TCP and UDP are fixed
-// addresses; a client selects a route by Name and can never supply an address.
+// Route is one destination behind a tunnel Landing. TCP and UDP are "IP:port"
+// or "domain:port", resolved by the Landing; a client selects a route by Name and can never supply an address.
 type Route struct {
 	Name string
 	TCP  string
@@ -34,6 +34,7 @@ type Route struct {
 // RouteStats counts business payload, seen from the Landing.
 type RouteStats struct {
 	Name       string `json:"name"`
+	Address    string `json:"address,omitempty"` // in use now, after DNS
 	Active     int64  `json:"active"`
 	UDPActive  int64  `json:"udp_active,omitempty"`
 	Opened     uint64 `json:"opened"`
@@ -42,11 +43,15 @@ type RouteStats struct {
 	Downloaded uint64 `json:"downloaded"`
 }
 
-type serverRoute struct {
-	tcp                      string
-	udp                      *net.UDPAddr
+type routeCounters struct {
 	active, udpActive        atomic.Int64
 	opened, failed, up, down atomic.Uint64
+}
+
+type serverRoute struct {
+	*routeCounters
+	config   Route
+	tcp, udp *target
 }
 
 func ValidRouteName(name string) bool {
@@ -64,45 +69,97 @@ func ValidRouteName(name string) bool {
 // NewTunnelServer accepts only tunnel sessions and forwards each Stream to the
 // route it names. All routes share the Session's Carriers and scheduler.
 func NewTunnelServer(ctx context.Context, token string, routes []Route, maxSessions int, requested SchedulerMode) (*Server, error) {
-	if len(routes) == 0 {
-		return nil, errors.New("a tunnel Landing requires at least one route")
-	}
-	table := make(map[string]*serverRoute, len(routes))
-	for _, r := range routes {
-		if !ValidRouteName(r.Name) || table[r.Name] != nil {
-			return nil, fmt.Errorf("route name %q is invalid or repeated", r.Name)
-		}
-		if r.TCP == "" && r.UDP == "" {
-			return nil, fmt.Errorf("route %s has no destination", r.Name)
-		}
-		out := &serverRoute{tcp: r.TCP}
-		if r.TCP != "" {
-			if _, _, err := net.SplitHostPort(r.TCP); err != nil {
-				return nil, fmt.Errorf("route %s: %w", r.Name, err)
-			}
-		}
-		if r.UDP != "" {
-			a, err := resolveUOTBackend(r.UDP)
-			if err != nil {
-				return nil, fmt.Errorf("route %s: %w", r.Name, err)
-			}
-			out.udp = a
-		}
-		table[r.Name] = out
-	}
-	// The placeholder backend is unreachable: with a route table, only named
-	// routes are served.
+	// The placeholder backend is never used: only named routes are served.
 	srv, err := newServer(ctx, token, "127.0.0.1:0", maxSessions, requested)
 	if err != nil {
 		return nil, err
 	}
-	srv.routes = table
+	srv.tunnel = true
+	if err = srv.SetRoutes(routes); err != nil {
+		srv.Close()
+		return nil, err
+	}
+	go srv.refreshTargets()
 	return srv, nil
 }
 
+// SetRoutes replaces the route table. Open connections are not touched; new
+// ones use the new table at once.
+func (srv *Server) SetRoutes(routes []Route) error {
+	if !srv.tunnel {
+		return errors.New("only a tunnel Landing has routes")
+	}
+	srv.routeUpdate.Lock()
+	defer srv.routeUpdate.Unlock()
+	var old map[string]*serverRoute
+	if p := srv.routes.Load(); p != nil {
+		old = *p
+	}
+	table := make(map[string]*serverRoute, len(routes))
+	for _, r := range routes {
+		if !ValidRouteName(r.Name) || table[r.Name] != nil {
+			return fmt.Errorf("route name %q is invalid or repeated", r.Name)
+		}
+		if r.TCP == "" && r.UDP == "" {
+			return fmt.Errorf("route %s has no destination", r.Name)
+		}
+		before := old[r.Name]
+		if before != nil && before.config == r {
+			table[r.Name] = before
+			continue
+		}
+		out := &serverRoute{config: r, routeCounters: &routeCounters{}}
+		if before != nil {
+			out.routeCounters = before.routeCounters
+		}
+		var err error
+		if r.TCP != "" {
+			if out.tcp, err = newTarget(r.TCP); err != nil {
+				return fmt.Errorf("route %s: %w", r.Name, err)
+			}
+		}
+		if r.UDP != "" {
+			if out.udp, err = newTarget(r.UDP); err != nil {
+				return fmt.Errorf("route %s: %w", r.Name, err)
+			}
+		}
+		table[r.Name] = out
+	}
+	srv.routes.Store(&table)
+	for name, r := range table {
+		if r != old[name] {
+			go r.refresh(srv.ctx, targetRetryLookup)
+		}
+	}
+	return nil
+}
+
+func (r *serverRoute) refresh(ctx context.Context, age time.Duration) {
+	for _, t := range []*target{r.tcp, r.udp} {
+		if t != nil {
+			_ = t.refresh(ctx, age)
+		}
+	}
+}
+
+func (srv *Server) refreshTargets() {
+	ticker := time.NewTicker(targetRefreshEvery)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-srv.ctx.Done():
+			return
+		case <-ticker.C:
+			for _, r := range *srv.routes.Load() {
+				go r.refresh(srv.ctx, targetRetryLookup)
+			}
+		}
+	}
+}
+
 func (srv *Server) route(name string) *serverRoute {
-	if srv.routes != nil {
-		return srv.routes[name]
+	if srv.tunnel {
+		return (*srv.routes.Load())[name]
 	}
 	if name != "" {
 		return nil
@@ -111,9 +168,17 @@ func (srv *Server) route(name string) *serverRoute {
 }
 
 func (srv *Server) RouteSnapshots() []RouteStats {
-	out := make([]RouteStats, 0, len(srv.routes))
-	for name, r := range srv.routes {
-		out = append(out, RouteStats{Name: name, Active: r.active.Load(), UDPActive: r.udpActive.Load(), Opened: r.opened.Load(), Failed: r.failed.Load(), Uploaded: r.up.Load(), Downloaded: r.down.Load()})
+	out := []RouteStats{}
+	if p := srv.routes.Load(); p != nil {
+		for name, r := range *p {
+			s := RouteStats{Name: name, Active: r.active.Load(), UDPActive: r.udpActive.Load(), Opened: r.opened.Load(), Failed: r.failed.Load(), Uploaded: r.up.Load(), Downloaded: r.down.Load()}
+			if r.tcp != nil {
+				if a := r.tcp.known(); len(a) > 0 {
+					s.Address = a[0]
+				}
+			}
+			out = append(out, s)
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out

@@ -44,7 +44,7 @@ def local_test_secrets() -> list[bytes]:
 
 
 def acceptance_text(identity: str, capacity: dict, runtime: dict, complete: bool, scheduler: dict, *, version: str, untested: bool=False, preview: bool=False, background_release: bool=False, feature_release: bool=False, stable_release: bool=False, stable_candidate: bool=False, stable_patch: bool=False) -> str:
-    stable_protocol = stable_release or stable_candidate or version.startswith('1.')
+    stable_protocol = stable_release or stable_candidate or version.startswith(('1.','2.'))
     protocol='MPX/4 Protocol Version 4 Stable' if stable_protocol else 'MPX/4 Draft 04'
     text=f'# {version} / {protocol} acceptance\n\n'
     stage='stable-protocol-v4-release' if stable_release else ('stable-protocol-v4-candidate' if stable_candidate else ('stable-protocol-v4-implementation-release' if stable_patch else ('control-plane-feature-release' if feature_release else ('background-resident-feature-release' if background_release else ('preview-with-known-limitations' if preview else ('untested-by-request release' if untested else ('short-capacity-and-physical-validated' if complete else 'candidate; required acceptance pending')))))))
@@ -132,7 +132,7 @@ def check_stable_candidate(tests: dict, identity: str, version: str, *, root: pa
         gates.require(record.get('exit_code')==0 and local.is_file() and not local.is_symlink() and local.resolve().is_relative_to(root.resolve()) and source.sha(local.read_bytes())==record.get('sha256'),'Missing, failed or changed stable-candidate evidence: '+name)
 
 def check_stable_patch(tests: dict, identity: str, version: str, *, root: pathlib.Path=ROOT) -> None:
-    gates.require(version.startswith('1.') and version!=STABLE_VERSION and (ROOT/'provisioning/VERSION').read_text().strip()==version,'Stable implementation release requires one matched 1.x suite version')
+    gates.require(version.startswith(('1.','2.')) and version!=STABLE_VERSION and (ROOT/'provisioning/VERSION').read_text().strip()==version,'Stable implementation release requires one matched suite version')
     gates.require(tests.get('source_id')==identity and tests.get('version')==version and tests.get('verified') is True and tests.get('status')=='correctness-passed','Stable implementation release requires current-source correctness evidence')
     commands=tests.get('commands',[]); names=[r.get('name') for r in commands]
     gates.require(STABLE_PATCH_REQUIRED.issubset(set(names)) and len(names)==len(set(names)),'Stable implementation release test inventory missing or duplicated')
@@ -189,11 +189,11 @@ def main() -> None:
     args=parser.parse_args()
     gates.require(sum(bool(x) for x in [args.engineering,args.require_live,args.untested_release,args.preview_release,args.background_release,args.feature_release,args.stable_release,args.stable_candidate,args.stable_patch]) <= 1,'Select at most one packaging mode')
     version=(ROOT/'macos/VERSION').read_text().strip()
-    gates.require(version in {'0.9.8','0.10.0','0.10.1','0.10.2','0.10.3','0.10.4','0.10.5','0.10.6','0.10.7','0.10.8','0.10.9','0.10.10','0.10.11','0.10.12','1.0.0','1.0.1','1.0.2','1.0.3','1.0.4','1.0.5','1.1.0','1.1.1','1.1.2','1.1.3','1.1.4','1.1.5','1.1.6','1.1.7','1.1.8'},'Unsupported release version for this packaging script')
+    gates.require(version in {'0.9.8','0.10.0','0.10.1','0.10.2','0.10.3','0.10.4','0.10.5','0.10.6','0.10.7','0.10.8','0.10.9','0.10.10','0.10.11','0.10.12','1.0.0','1.0.1','1.0.2','1.0.3','1.0.4','1.0.5','1.1.0','1.1.1','1.1.2','1.1.3','1.1.4','1.1.5','1.1.6','1.1.7','1.1.8','2.0.0'},'Unsupported release version for this packaging script')
     if args.feature_release: gates.require(version.startswith('0.10.'),'--feature-release is defined for 0.10.x')
     if args.stable_release: gates.require(version==STABLE_VERSION,'--stable-release is defined for 1.0.0')
     if args.stable_candidate: gates.require(version==STABLE_VERSION,'--stable-candidate is defined for 1.0.0')
-    if args.stable_patch: gates.require(version.startswith('1.') and version!=STABLE_VERSION,'--stable-patch is defined for post-1.0.0 Stable implementation releases')
+    if args.stable_patch: gates.require(version.startswith(('1.','2.')) and version!=STABLE_VERSION,'--stable-patch is defined for post-1.0.0 Stable implementation releases')
     out=ROOT/'dist'/('userspace-'+version)
     files=source.collect();sums=source.manifest(files);identity=source.sha(sums)
     gates.require((out/'SOURCE_ID').read_text().strip()==identity and (out/'SOURCE_SHA256SUMS').read_bytes()==sums,'Source freeze missing or stale')

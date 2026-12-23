@@ -104,7 +104,7 @@ func (srv *Server) EnableUOT(backend string) error {
 	if srv.started || srv.ctx.Err() != nil {
 		return errors.New("configure UoT before starting Landing")
 	}
-	srv.single.udp = a
+	srv.single.udp = &target{addrs: []string{a.String()}}
 	return nil
 }
 
@@ -338,13 +338,11 @@ func (srv *Server) openProductBackend(st *Stream) {
 			finish(0)
 		}
 	case productServiceTCP:
-		if r.tcp == "" {
+		if r.tcp == nil {
 			finish(productStatusNoRoute)
 			return
 		}
-		ctx, cancel := context.WithTimeout(st.s.ctx, 5*time.Second)
-		c, err := PlainDial(ctx, r.tcp)
-		cancel()
+		c, err := r.tcp.dial(st.s.ctx)
 		if err != nil {
 			r.failed.Add(1)
 			finish(productStatusUnreachable)
@@ -374,7 +372,7 @@ func (srv *Server) openProductBackend(st *Stream) {
 		st.s.uotActiveFlows++
 		st.s.mu.Unlock()
 		defer func() { st.s.mu.Lock(); st.s.uotActiveFlows--; st.s.mu.Unlock() }()
-		c, err := net.DialUDP("udp", nil, r.udp)
+		c, err := r.udp.dialUDP(st.s.ctx)
 		if err != nil {
 			r.failed.Add(1)
 			finish(productStatusUnreachable)

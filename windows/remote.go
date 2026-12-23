@@ -146,7 +146,7 @@ func (a *App) SetRemoteManagement(enabled bool, server string) error {
 		a.state.Remote.Connected = false
 	}
 	err := saveSettings(a.settings)
-	resident := a.effectiveBackgroundResidentLocked()
+	resident := a.settings.BackgroundResident
 	a.refreshSettingsViewLocked()
 	a.refreshRemoteViewLocked()
 	a.mu.Unlock()
@@ -218,7 +218,7 @@ func (a *App) PairRemoteManagement(server, code string) error {
 	a.state.Remote.Status = "已配对 · 正在连接"
 	a.state.Remote.Connected = false
 	err = saveSettings(a.settings)
-	resident := a.effectiveBackgroundResidentLocked()
+	resident := a.settings.BackgroundResident
 	a.refreshSettingsViewLocked()
 	a.refreshRemoteViewLocked()
 	a.appendLogLocked("远程管理设备已配对")
@@ -251,7 +251,7 @@ func (a *App) UnpairRemoteManagement() error {
 	a.state.Remote.Connected = false
 	a.state.Remote.Status = "未配对"
 	err := saveSettings(a.settings)
-	resident := a.effectiveBackgroundResidentLocked()
+	resident := a.settings.BackgroundResident
 	a.refreshSettingsViewLocked()
 	a.refreshRemoteViewLocked()
 	a.appendLogLocked("远程管理设备已在本机解除配对")
@@ -414,11 +414,13 @@ func (a *App) applyRemoteDesired(desired remoteDesiredState) {
 		if current != desired.ProvisioningURL {
 			if err := a.SetProvisioningURL(desired.ProvisioningURL); err != nil {
 				a.setProblem("远程配置分配失败：" + err.Error())
+			} else {
+				syncRequested = true
 			}
 		}
 	}
 	if syncRequested {
-		if _, err := a.SyncProvisioning(); err != nil {
+		if err := a.SyncProvisioning(); err != nil {
 			a.setProblem("远程配置同步失败：" + err.Error())
 		}
 	}
@@ -447,14 +449,17 @@ func (a *App) applyRemoteDesired(desired remoteDesiredState) {
 
 func (a *App) remoteReport(base *url.URL, credential remoteCredential) error {
 	a.mu.Lock()
-	revision, bundleID := "", ""
-	if a.managed != nil {
-		if a.managed.Profile != nil {
-			revision = a.managed.Profile.Revision
-		}
-		if a.managed.Bundle != nil {
-			revision = a.managed.Bundle.Revision
-			bundleID = a.managed.Bundle.BundleID
+	revision, id := "", ""
+	profiles := map[string]string{}
+	if a.saved != nil {
+		revision, id = a.saved.Config.revision(), a.saved.Config.ID
+	}
+	for _, e := range a.state.Event.Entries {
+		profiles[e.Name] = "运行中"
+		if !a.state.Running {
+			profiles[e.Name] = a.state.Status
+		} else if e.LastError != "" {
+			profiles[e.Name] = e.LastError
 		}
 	}
 	report := remoteDeviceReport{
@@ -462,8 +467,8 @@ func (a *App) remoteReport(base *url.URL, credential remoteCredential) error {
 		Running:           a.state.Running,
 		Status:            a.state.Status,
 		ConfigRevision:    revision,
-		BundleID:          bundleID,
-		ProfileStatus:     cloneStringMap(a.state.ProfileStatus),
+		BundleID:          id,
+		ProfileStatus:     profiles,
 		UpdateStatus:      a.state.Update.Status,
 		LastError:         a.state.Problem,
 		RestartGeneration: a.settings.RemoteRestartGeneration,
@@ -522,12 +527,4 @@ func minInt(a, b int) int {
 		return a
 	}
 	return b
-}
-
-func cloneStringMap(src map[string]string) map[string]string {
-	out := make(map[string]string, len(src))
-	for k, v := range src {
-		out[k] = v
-	}
-	return out
 }

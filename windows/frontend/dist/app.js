@@ -1,7 +1,5 @@
 let state = null;
-let draftRelays = [];
 let toastTimer = null;
-let localDraftDirty = false;
 
 const $ = (id) => document.getElementById(id);
 const appApi = () => window.go?.main?.App;
@@ -38,10 +36,6 @@ function esc(text) {
 function schedulerLabel(mode) {
   return ({auto:'Auto',aggregate:'Aggregate',protect:'Protect',weighted:'Weighted'})[mode] || mode || 'Auto';
 }
-function schedulerHint(mode) {
-  return ({auto:'通用自适应策略',aggregate:'更积极地并行使用健康 Carrier',protect:'优先隔离不稳定路径并保留探测',weighted:'容量先验 + 实时 RTT/队列/Delivery 反馈'})[mode] || '';
-}
-
 async function refreshState() {
   try { applyState(await call('GetState')); } catch (e) { showToast(String(e), true); }
 }
@@ -55,138 +49,50 @@ function applyState(next) {
   $('problemText').textContent = next.problem || '';
   $('problemText').classList.toggle('hidden', !next.problem);
 
-  const settings = next.settings || {};
-  const profile = settings.profile || {};
-  const managed = next.managed || {};
-  const source = settings.configuration_source || 'local';
-  const endpointPort = source === 'managed' && managed.profiles?.length
-    ? (managed.profiles.find(p => (managed.selected_ids || []).includes(p.id))?.listen_port || managed.profiles[0].listen_port)
-    : (profile.listen_port || 1081);
-  $('localEndpoint').textContent = `127.0.0.1:${endpointPort}`;
-  $('startStopBtn').textContent = next.running || next.busy ? '停止转发' : '启动转发';
-  $('startStopBtn').classList.toggle('danger-ghost', next.running || next.busy);
-  $('startStopBtn').classList.toggle('primary', !(next.running || next.busy));
-
+  const tunnel = next.tunnel || {};
   const ev = next.event || {};
+  const paths = ev.path_stats || [];
+  const active = next.running || next.busy;
+  $('tunnelLine').textContent = tunnel.loaded
+    ? `${tunnel.name || '隧道'} · ${tunnel.relay_count} 台 Relay · ${(tunnel.entries || []).length} 个落地`
+    : '还没有配置。请在下方填写同步地址。';
+  $('startStopBtn').textContent = active ? '停止转发' : '启动转发';
+  $('startStopBtn').classList.toggle('danger-ghost', active);
+  $('startStopBtn').classList.toggle('primary', !active);
+  $('startStopBtn').disabled = !active && !tunnel.configured;
+  $('syncBtn').disabled = !tunnel.display_endpoint;
   $('connectionsValue').textContent = Number(ev.connections || 0).toLocaleString();
-  $('sentValue').textContent = formatBytes(ev.sent || 0);
-  $('receivedValue').textContent = formatBytes(ev.received || 0);
-  $('lossValue').textContent = `${Number(ev.retransmits || 0).toLocaleString()} / ${Number(ev.dropped || 0).toLocaleString()}`;
-
-  document.querySelectorAll('#sourceSegment .segment').forEach(btn => btn.classList.toggle('active', btn.dataset.source === source));
-  $('localConfigPane').classList.toggle('hidden', source !== 'local');
-  $('managedConfigPane').classList.toggle('hidden', source !== 'managed');
-
-  if (!localDraftDirty) loadLocalForm(profile, settings.transport_key_set);
-  renderManaged(managed, next.running || next.busy);
-  renderDiagnostics(next);
+  $('sentValue').textContent = formatBytes(ev.sent);
+  $('receivedValue').textContent = formatBytes(ev.received);
+  $('pathsValue').textContent = paths.length ? `${paths.filter(p => p.connected).length} / ${paths.length}` : '—';
+  renderEntries(tunnel, ev, next.running);
+  $('managedEndpointLabel').textContent = tunnel.display_endpoint || '尚未配置';
+  $('managedSummary').textContent = tunnel.loaded
+    ? `${tunnel.status} · 隧道版本 ${tunnel.tunnel_revision || '—'} · 落地版本 ${tunnel.landing_revision || '—'} · ${tunnel.fetched_at}`
+    : tunnel.status || '未配置';
+  $('clearBtn').disabled = active || !tunnel.configured;
+  $('schedulerStatus').textContent = `调度 ${schedulerLabel(ev.effective_scheduler_mode || tunnel.scheduler_mode)}`;
+  $('emptyPaths').classList.toggle('hidden', paths.length > 0);
+  $('pathGroups').innerHTML = paths.length ? `<div class="path-list">${paths.map(pathCard).join('')}</div>` : '';
   renderResources(next);
   renderLogs(next.logs || []);
   renderSettings(next);
-  setLocked(next.running || next.busy);
 }
 
-function loadLocalForm(profile, keySet) {
-  $('listenPort').value = profile.listen_port || 1081;
-  $('tcpEnabled').checked = !!profile.tcp_enabled;
-  $('udpEnabled').checked = !!profile.udp_enabled;
-  $('uotEnabled').checked = !!profile.uot_enabled;
-  $('schedulerMode').value = profile.scheduler_mode || 'auto';
-  $('schedulerHint').textContent = schedulerHint($('schedulerMode').value);
-  $('transportKey').value = '';
-  $('transportKey').placeholder = keySet ? '已通过 DPAPI 保存；留空保持不变' : '64 位十六进制 Transport Key';
-  $('transportKeyState').textContent = keySet ? 'Transport Key 已安全保存。输入新值才会替换。' : '尚未保存 Transport Key。';
-  draftRelays = JSON.parse(JSON.stringify(profile.relays || []));
-  while (draftRelays.length < 2) draftRelays.push({host:'',port:24001});
-  renderRelays();
-}
-
-function renderRelays() {
-  const weighted = $('schedulerMode').value === 'weighted';
-  $('schedulerHint').textContent = schedulerHint($('schedulerMode').value);
-  $('relayList').innerHTML = draftRelays.map((relay, i) => `
-    <div class="relay-row" data-index="${i}">
-      <div class="relay-index">${i+1}</div>
-      <label class="field"><span>Host / IP</span><input data-k="host" value="${esc(relay.host || '')}" placeholder="relay.example.com"></label>
-      <label class="field"><span>端口</span><input data-k="port" type="number" min="1" max="65535" value="${Number(relay.port || 24001)}"></label>
-      <label class="field weighted-field ${weighted?'':'hidden-field'}"><span>下行 Mbps</span><input data-k="download_mbps" type="number" min="0.1" max="6553.5" step="0.1" value="${relay.download_mbps ?? ''}" placeholder="必填"></label>
-      <label class="field weighted-field ${weighted?'':'hidden-field'}"><span>上行 Mbps</span><input data-k="upload_mbps" type="number" min="0.1" max="6553.5" step="0.1" value="${relay.upload_mbps ?? ''}" placeholder="自动"></label>
-      <button class="icon-button remove-relay" title="删除" ${draftRelays.length<=2?'disabled':''}>×</button>
-    </div>`).join('');
-  $('addRelayBtn').disabled = draftRelays.length >= 8;
-  document.querySelectorAll('.relay-row input').forEach(input => input.addEventListener('input', e => {
-    const row = e.target.closest('.relay-row'); const i = Number(row.dataset.index); const k = e.target.dataset.k;
-    let value = e.target.value;
-    if (['port','download_mbps','upload_mbps'].includes(k)) value = value === '' ? null : Number(value);
-    draftRelays[i][k] = value;
-    localDraftDirty = true;
-  }));
-  document.querySelectorAll('.remove-relay').forEach(btn => btn.addEventListener('click', e => {
-    const i = Number(e.target.closest('.relay-row').dataset.index);
-    if (draftRelays.length > 2) { draftRelays.splice(i,1); localDraftDirty = true; renderRelays(); }
-  }));
-}
-
-function gatherLocalProfile() {
-  return {
-    listen_port: Number($('listenPort').value),
-    tcp_enabled: $('tcpEnabled').checked,
-    udp_enabled: $('udpEnabled').checked,
-    uot_enabled: $('uotEnabled').checked,
-    scheduler_mode: $('schedulerMode').value,
-    relays: draftRelays.map(r => ({
-      host: String(r.host || '').trim(),
-      port: Number(r.port || 0),
-      ...(r.download_mbps != null && r.download_mbps !== '' ? {download_mbps:Number(r.download_mbps)} : {}),
-      ...(r.upload_mbps != null && r.upload_mbps !== '' ? {upload_mbps:Number(r.upload_mbps)} : {}),
-    })),
-    transport_key: $('transportKey').value.trim(),
-  };
-}
-
-function renderManaged(m, locked) {
-  $('managedEndpointLabel').textContent = m.display_endpoint || '尚未配置';
-  $('managedSummary').classList.toggle('empty', !m.kind);
-  $('managedSummary').innerHTML = m.kind ? `
-    <strong>${esc(m.display_name || (m.kind === 'bundle' ? 'Bundle' : 'Profile'))}</strong>
-    <span class="badge ${m.from_cache?'learning':'active'}">${m.from_cache?'LKG':'LIVE'}</span>
-    <div class="managed-profile-meta">${esc(m.kind)} · revision ${esc(m.revision || '—')} ${m.bundle_mode ? '· '+esc(m.bundle_mode) : ''} ${m.fetched_at ? '· '+esc(m.fetched_at) : ''} · ${esc(m.status || '')}</div>
-  ` : '保存 Provisioning URL 后同步 Profile / Bundle。';
-  const selected = new Set(m.selected_ids || []);
-  $('managedProfiles').innerHTML = (m.profiles || []).map(p => `
-    <label class="managed-profile">
-      <input class="managed-select" type="${m.bundle_mode==='single_select'?'radio':'checkbox'}" name="managedProfile" value="${esc(p.id)}" ${selected.has(p.id)?'checked':''} ${locked?'disabled':''}>
-      <div class="managed-profile-main">
-        <div class="managed-profile-title">${esc(p.name || p.id)}</div>
-        <div class="managed-profile-meta">127.0.0.1:${p.listen_port} · ${schedulerLabel(p.scheduler_mode)} · ${p.tcp_enabled?'TCP ':''}${p.udp_enabled?'UDP ':''}${p.uot_enabled?'UoT ':''}${p.background_resident?'· 后台常驻':''}</div>
-      </div>
-      <span class="badge neutral">Userspace</span>
-    </label>`).join('');
-}
-
-function renderDiagnostics(s) {
-  const ev = s.event || {};
-  const scheduler = ev.effective_scheduler_mode || ev.configured_scheduler_mode || s.settings?.profile?.scheduler_mode || 'auto';
-  $('schedulerStatus').textContent = `Scheduler ${schedulerLabel(scheduler)}`;
-  const bundle = s.managed?.kind === 'bundle';
-  $('bundleStatus').classList.toggle('hidden', !bundle);
-  if (bundle) $('bundleStatus').textContent = `${s.managed.display_name || 'Bundle'} · ${(s.managed.selected_ids || []).length} 个 Profile · ${s.status || ''}`;
-
-  const groups = [];
-  if (Object.keys(s.profile_events || {}).length) {
-    for (const p of s.managed?.profiles || []) {
-      const pev = s.profile_events[p.id]; if (!pev) continue;
-      groups.push({title:`${p.name || p.id} · 127.0.0.1:${p.listen_port}`, event:pev, status:s.profile_status?.[p.id], error:s.profile_errors?.[p.id]});
-    }
-  } else if ((ev.path_stats || []).length) {
-    groups.push({title:'当前 Session', event:ev, status:s.running?'运行中':'连接中'});
-  }
-  $('emptyPaths').classList.toggle('hidden', groups.length > 0);
-  $('pathGroups').innerHTML = groups.map(g => `
-    <div class="path-group">
-      <div class="path-group-title">${esc(g.title)} <span class="badge ${g.status==='运行中'?'active':'neutral'}">${esc(g.status || '')}</span>${g.error?`<span class="problem">${esc(g.error)}</span>`:''}</div>
-      <div class="path-list">${(g.event.path_stats || []).map(pathCard).join('') || '<div class="empty-state">正在等待路径统计…</div>'}</div>
-    </div>`).join('');
+function renderEntries(tunnel, ev, running) {
+  const live = Object.fromEntries((ev.entries || []).map(e => [e.route, e]));
+  const entries = tunnel.entries || [];
+  if (!entries.length) { $('entryList').innerHTML = `<div class="empty-state">${tunnel.loaded ? '这条隧道还没有落地。' : '同步后显示落地列表。'}</div>`; return; }
+  $('entryList').innerHTML = entries.map(e => {
+    const s = running && e.enabled ? live[e.route] : null;
+    const usage = s ? `${s.connections} 个连接 · ↓ ${formatBytes(s.received)} · ↑ ${formatBytes(s.sent)}` : e.enabled ? (running ? '正在打开…' : '未运行') : '已停用';
+    return `<div class="managed-profile">
+      <input type="checkbox" class="entry-enabled" data-route="${esc(e.route)}" aria-label="启用 ${esc(e.name)}" ${e.enabled ? 'checked' : ''}>
+      <div class="managed-profile-main"><div class="managed-profile-title">${esc(e.name)}</div>
+        <div class="managed-profile-meta">127.0.0.1:${e.listen_port} · TCP${e.udp ? ' / UDP' : ''} · ${esc(usage)}</div>
+        ${s?.last_error ? `<div class="path-reason" title="${esc(s.last_error)}">最近错误：${esc(s.last_error)}</div>` : ''}</div>
+      <button class="button secondary compact entry-copy" data-address="127.0.0.1:${e.listen_port}">复制</button></div>`;
+  }).join('');
 }
 
 function pathCard(p) {
@@ -211,10 +117,7 @@ function pathCard(p) {
 }
 
 function renderResources(s) {
-  let r = s.event?.resources || null;
-  if (!r) {
-    for (const ev of Object.values(s.profile_events || {})) { if (ev.resources) { r = ev.resources; break; } }
-  }
+  const r = s.event?.resources || null;
   const streamItems = r ? [
     ['Active Streams', r.active_streams], ['Closing Streams', r.closing_streams], ['Local Connections', r.local_connections],
     ['Opening', r.lifecycle_opening], ['Open Bidirectional', r.lifecycle_open_bidirectional], ['Half Closed', r.lifecycle_half_closed],
@@ -241,21 +144,11 @@ function renderSettings(s) {
   $('backgroundResident').checked = !!settings.background_resident;
   $('automaticUpdates').checked = !!settings.automatic_updates;
   $('remoteEnabled').checked = !!s.remote?.enabled;
-  $('remoteServer').value = s.remote?.server || settings.remote_server || '';
+  if (document.activeElement !== $('remoteServer')) $('remoteServer').value = s.remote?.server || settings.remote_server || '';
   $('remoteStatus').textContent = `${s.remote?.status || '关闭'}${s.remote?.device_id ? ' · '+s.remote.device_id : ''}`;
   $('updateStatus').textContent = s.update?.status || '';
   $('installUpdateBtn').classList.toggle('hidden', !s.update?.available);
   $('installUpdateBtn').textContent = s.update?.version ? `安装 ${s.update.version}` : '安装更新';
-  const managedControlsResident = settings.configuration_source === 'managed' && !!s.managed?.kind;
-  $('backgroundResident').disabled = managedControlsResident;
-}
-
-function setLocked(locked) {
-  document.querySelectorAll('#localConfigPane input,#localConfigPane select,#localConfigPane button').forEach(el => el.disabled = locked || (el.classList.contains('remove-relay') && draftRelays.length<=2));
-  $('sourceSegment').querySelectorAll('button').forEach(el => el.disabled = locked);
-  $('saveProvisioningBtn').disabled = locked;
-  $('clearProvisioningBtn').disabled = locked;
-  $('saveManagedSelectionBtn').disabled = locked;
 }
 
 async function runAction(promise, ok) {
@@ -265,19 +158,15 @@ async function runAction(promise, ok) {
 
 function bind() {
   $('startStopBtn').addEventListener('click', async () => { try { if (state?.running || state?.busy) await runAction(call('Stop'), '已停止'); else await runAction(call('Start'), '正在启动'); } catch {} });
-  $('copyEndpointBtn').addEventListener('click', () => navigator.clipboard.writeText($('localEndpoint').textContent).then(()=>showToast('本地入口已复制')));
   $('doctorBtn').addEventListener('click', async()=>{ try { const m=await call('Doctor'); showToast(m||'环境正常'); } catch(e){showToast(String(e),true);} });
 
-  document.querySelectorAll('#sourceSegment .segment').forEach(btn => btn.addEventListener('click', async()=>{ try { await runAction(call('SetConfigurationSource', btn.dataset.source)); } catch {} }));
-  ['listenPort','tcpEnabled','udpEnabled','uotEnabled','transportKey'].forEach(id => $(id).addEventListener('input',()=>localDraftDirty=true));
-  $('schedulerMode').addEventListener('change',()=>{localDraftDirty=true;renderRelays();});
-  $('addRelayBtn').addEventListener('click',()=>{if(draftRelays.length<8){draftRelays.push({host:'',port:24001});localDraftDirty=true;renderRelays();}});
-  $('saveLocalBtn').addEventListener('click',async()=>{try{await call('SaveLocalProfile',gatherLocalProfile());localDraftDirty=false;showToast('本地配置已保存');await refreshState();}catch(e){showToast(String(e),true);}});
-
-  $('saveProvisioningBtn').addEventListener('click',async()=>{try{await runAction(call('SetProvisioningURL',$('provisioningURL').value),'Provisioning 地址已保存');$('provisioningURL').value='';}catch{}});
-  $('syncProvisioningBtn').addEventListener('click',async()=>{try{await runAction(call('SyncProvisioning'),'Provisioning 已同步');}catch{}});
-  $('clearProvisioningBtn').addEventListener('click',async()=>{try{await runAction(call('ClearProvisioning'),'远端配置已清除');}catch{}});
-  $('saveManagedSelectionBtn').addEventListener('click',async()=>{const ids=[...document.querySelectorAll('.managed-select:checked')].map(x=>x.value);try{await runAction(call('SetManagedSelection',ids),'Profile 选择已保存');}catch{}});
+  $('syncBtn').addEventListener('click',async()=>{try{await runAction(call('SyncProvisioning'),'配置已同步');}catch{}});
+  $('saveProvisioningBtn').addEventListener('click',async()=>{const v=$('provisioningURL').value.trim();if(!v){showToast('请先粘贴同步地址',true);return;}try{await call('SetProvisioningURL',v);$('provisioningURL').value='';await runAction(call('SyncProvisioning'),'配置已同步');}catch(e){showToast(String(e),true);}});
+  $('importBtn').addEventListener('click',()=>$('importFile').click());
+  $('importFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;try{await runAction(call('ImportTunnel',await file.text()),'配置文件已导入');}catch{}});
+  $('clearBtn').addEventListener('click',async()=>{try{await runAction(call('ClearTunnel'),'配置已清除');}catch{}});
+  $('entryList').addEventListener('change',async e=>{if(e.target.matches('.entry-enabled'))try{await runAction(call('SetLandingEnabled',e.target.dataset.route,e.target.checked));}catch{}});
+  $('entryList').addEventListener('click',e=>{const b=e.target.closest('.entry-copy');if(b)navigator.clipboard.writeText(b.dataset.address).then(()=>showToast('已复制 '+b.dataset.address));});
 
   $('backgroundResident').addEventListener('change',async e=>{try{await runAction(call('SetBackgroundResident',e.target.checked));}catch{}});
   $('automaticUpdates').addEventListener('change',async e=>{try{await runAction(call('SetAutomaticUpdates',e.target.checked));}catch{}});

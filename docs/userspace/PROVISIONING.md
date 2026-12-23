@@ -1,5 +1,7 @@
 # Provisioning and remote device control — v1.1.1
 
+> 2.0 clients and the tunnel Landing use `/v1/tunnel/<secret>` and `/v1/exit/<secret>`, described in [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md). Profiles and Bundles below serve 1.x clients only.
+
 Provisioning is the optional control plane for distributing MPTCP Userspace Profiles/Bundles and managing opted-in MPTCP Desk devices. Application payload traffic does **not** pass through Provisioning.
 
 ## Deployment model

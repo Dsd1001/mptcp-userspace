@@ -824,6 +824,7 @@ func validateInput(name string, cfg provisionConfig) error {
 type app struct {
 	store        *store
 	bundles      *bundleStore
+	tunnels      *tunnelStore
 	devices      *deviceStore
 	mutationMu   sync.Mutex
 	adminUser    string
@@ -1426,6 +1427,8 @@ func (a *app) handler() http.Handler {
 	})
 	mux.HandleFunc("/v1/config/", a.publicConfig)
 	mux.HandleFunc("/v1/bundle/", a.publicBundle)
+	mux.HandleFunc("/v1/tunnel/", a.publicTunnel("/v1/tunnel/", false))
+	mux.HandleFunc("/v1/exit/", a.publicTunnel("/v1/exit/", true))
 	mux.HandleFunc("/v1/device/pair", a.devicePair)
 	mux.HandleFunc("/v1/device/poll", a.devicePoll)
 	mux.HandleFunc("/v1/device/report", a.deviceReport)
@@ -1438,6 +1441,8 @@ func (a *app) handler() http.Handler {
 	mux.HandleFunc("/admin/api/profiles/", a.requireAdmin(a.adminProfileByID))
 	mux.HandleFunc("/admin/api/bundles", a.requireAdmin(a.adminBundles))
 	mux.HandleFunc("/admin/api/bundles/", a.requireAdmin(a.adminBundleByID))
+	mux.HandleFunc("/admin/api/tunnels", a.requireAdmin(a.adminTunnels))
+	mux.HandleFunc("/admin/api/tunnels/", a.requireAdmin(a.adminTunnelByID))
 	mux.HandleFunc("/admin/api/devices", a.requireAdmin(a.adminDevices))
 	mux.HandleFunc("/admin/api/devices/", a.requireAdmin(a.adminDeviceByID))
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1496,6 +1501,10 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	ts, err := newTunnelStore(getenv("MPX_PROVISION_TUNNELS", filepath.Join(filepath.Dir(dataPath), "tunnels.json")))
+	if err != nil {
+		log.Fatal(err)
+	}
 	devicePath := getenv("MPX_PROVISION_DEVICES", filepath.Join(filepath.Dir(dataPath), "devices.json"))
 	ds, err := newDeviceStore(devicePath)
 	if err != nil {
@@ -1506,7 +1515,7 @@ func main() {
 			log.Fatalf("bundle %s invalid: %v", b.ID, err)
 		}
 	}
-	a := &app{store: st, bundles: bs, devices: ds, adminUser: user, adminPass: pass, passwordFile: passwordFile, publicBase: publicBase}
+	a := &app{store: st, bundles: bs, tunnels: ts, devices: ds, adminUser: user, adminPass: pass, passwordFile: passwordFile, publicBase: publicBase}
 	srv := &http.Server{Addr: listen, Handler: a.handler(), ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 35 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 32 << 10}
 	log.Printf("MPX Provisioning %s (%s) listening on %s (admin /admin)", Version, SourceID, listen)
 	log.Fatal(srv.ListenAndServe())

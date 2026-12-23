@@ -49,6 +49,8 @@ LoadCredential=config:/etc/mptcp-userspace/config.json
 DynamicUser=yes
 RuntimeDirectory=mptcp-userspace-landing
 RuntimeDirectoryMode=0700
+StateDirectory=mptcp-userspace-landing
+StateDirectoryMode=0700
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -635,6 +637,8 @@ func (m *manager) uninstall(yes, purge bool) error {
 		return errors.Join(err, undo())
 	}
 	if purge {
+		// systemd keeps a DynamicUser StateDirectory under private/.
+		_ = os.Remove(filepath.Join(m.root, "var/lib/private/mptcp-userspace-landing/provision.json"))
 		path, _ := m.path(configRel, false)
 		_ = os.Remove(filepath.Dir(path))
 	}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -29,10 +30,13 @@ type EntryStatus struct {
 
 type tunnelEntry struct {
 	Entry
-	listener                       net.Listener
+	ctx                            context.Context
+	cancel                         context.CancelFunc
+	done                           chan struct{} // the entry has released its port
 	active                         atomic.Int64
 	sent, received, opened, failed atomic.Uint64
 	mu                             sync.Mutex
+	name                           string // the only part that may change in place
 	lastError                      string
 	udp                            *multipath.UOTClient
 	udpSent, udpReceived           uint64 // from earlier Sessions
@@ -45,11 +49,25 @@ func (e *tunnelEntry) fail(err error) {
 	e.mu.Unlock()
 }
 
+// label is the display name; Entry.Name is what the entry was created with.
+func (e *tunnelEntry) label() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.name
+}
+
+func (e *tunnelEntry) rename(name string) {
+	e.mu.Lock()
+	e.name = name
+	e.mu.Unlock()
+}
+
 func (e *tunnelEntry) status() EntryStatus {
-	out := EntryStatus{Route: e.Route, Name: e.label(), ListenPort: e.ListenPort, Connections: e.active.Load(), Sent: e.sent.Load(), Received: e.received.Load(), Opened: e.opened.Load(), Failed: e.failed.Load()}
+	out := EntryStatus{Route: e.Route, ListenPort: e.ListenPort, Connections: e.active.Load(), Sent: e.sent.Load(), Received: e.received.Load(), Opened: e.opened.Load(), Failed: e.failed.Load()}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	out.LastError = e.lastError
+	out.Name = e.name
 	out.Sent += e.udpSent
 	out.Received += e.udpReceived
 	if e.udp != nil {
@@ -61,14 +79,15 @@ func (e *tunnelEntry) status() EntryStatus {
 	return out
 }
 
-// tunnel owns the local ports for its whole life and replaces the Session
-// behind them when the Landing restarts or every Relay is lost.
+// tunnel owns the local ports and replaces the Session behind them when the
+// Landing restarts, every Relay is lost, or the tunnel part is reconfigured.
 type tunnel struct {
+	mu      sync.Mutex
 	config  TunnelConfig
 	entries []*tunnelEntry
-	mu      sync.Mutex
 	session *multipath.Session
-	changed chan struct{}
+	changed chan struct{} // closed when the Session changes
+	redial  context.CancelFunc
 }
 
 // userspaceDesiredNOFILE leaves room for two sockets per local connection.
@@ -111,87 +130,132 @@ func (t *tunnel) current(ctx context.Context) (*multipath.Session, error) {
 	}
 }
 
+func (t *tunnel) list() []*tunnelEntry {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.entries
+}
+
 func (t *tunnel) statuses() []EntryStatus {
-	out := make([]EntryStatus, 0, len(t.entries))
-	for _, e := range t.entries {
+	out := []EntryStatus{}
+	for _, e := range t.list() {
 		out = append(out, e.status())
 	}
 	return out
 }
 
-func runTunnel(parent context.Context, c TunnelConfig) error {
+func runTunnel(parent context.Context, c TunnelConfig, updates <-chan TunnelConfig) error {
 	if err := ensureUserspaceFileLimit(); err != nil {
 		return err
 	}
 	ctx, cancel := context.WithCancel(parent)
-	defer cancel()
 	t := &tunnel{config: c, changed: make(chan struct{})}
-	var workers sync.WaitGroup
-	defer func() {
-		cancel()
-		for _, e := range t.entries {
-			e.listener.Close()
-		}
-		workers.Wait()
-	}()
-	for _, entry := range c.Entries {
-		l, err := multipath.PlainListen(ctx, entry.address())
-		if err != nil {
-			return fmt.Errorf("入口 %s 的本地端口 %d 不可用: %w", entry.label(), entry.ListenPort, err)
-		}
-		e := &tunnelEntry{Entry: entry, listener: l}
-		t.entries = append(t.entries, e)
-	}
-	serveErr := make(chan error, len(t.entries))
-	for _, e := range t.entries {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			if err := t.serve(ctx, e); err != nil {
-				serveErr <- err
-			}
-		}()
-	}
+	t.setEntries(ctx, c.Landings.Entries)
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); t.maintain(ctx) }()
-	defer func() { cancel(); <-stopped }()
-	select {
-	case <-ctx.Done():
-		return nil
-	case err := <-serveErr:
-		return err
+	defer func() {
+		cancel()
+		<-stopped
+		t.setEntries(ctx, nil)
+	}()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case c := <-updates:
+			t.apply(ctx, c)
+		}
 	}
+}
+
+func (t *tunnel) apply(ctx context.Context, c TunnelConfig) {
+	t.mu.Lock()
+	same := t.config.Tunnel.same(c.Tunnel)
+	t.config = c
+	redial := t.redial
+	t.mu.Unlock()
+	t.setEntries(ctx, c.Landings.Entries)
+	message := "落地已更新，隧道未中断"
+	if !same {
+		message = "隧道信息已更新，正在重新连接"
+		if redial != nil {
+			redial()
+		}
+	}
+	emit(Event{Kind: "config_applied", Message: message, Entries: t.statuses()})
+}
+
+// setEntries opens, closes and keeps local ports so that they match want. An
+// entry whose route and port are unchanged keeps its connections and counters.
+func (t *tunnel) setEntries(ctx context.Context, want []Entry) {
+	old := t.list()
+	next := make([]*tunnelEntry, len(want))
+	for i, w := range want {
+		for _, e := range old {
+			if e.Route == w.Route && e.ListenPort == w.ListenPort && e.UDP == w.UDP {
+				e.rename(w.label())
+				next[i] = e
+			}
+		}
+	}
+	for _, e := range old {
+		if !slices.Contains(next, e) {
+			e.cancel()
+			<-e.done // the port may be reused right away
+		}
+	}
+	for i, w := range want {
+		if next[i] == nil {
+			e := &tunnelEntry{Entry: w, name: w.label(), done: make(chan struct{})}
+			e.ctx, e.cancel = context.WithCancel(ctx)
+			next[i] = e
+			go func() { defer close(e.done); t.serve(e) }()
+		}
+	}
+	t.mu.Lock()
+	t.entries = next
+	t.mu.Unlock()
 }
 
 // maintain keeps one Session alive until ctx ends.
 func (t *tunnel) maintain(ctx context.Context) {
-	addresses := make([]string, len(t.config.Relays))
-	for i, r := range t.config.Relays {
-		addresses[i] = r.address()
-	}
-	mode, _ := t.config.scheduler()
-	capacities, _ := t.config.capacities()
 	delay, attempt := tunnelRetryBase, 0
 	for ctx.Err() == nil {
 		attempt++
 		if attempt == 1 {
 			emit(Event{Kind: "connecting", Message: "正在建立隧道", Entries: t.statuses()})
 		}
-		s, err := multipath.DialTunnel(ctx, addresses, t.config.TransportKey, mode, capacities)
-		if err == nil {
-			delay, attempt = tunnelRetryBase, 0
-			t.hold(ctx, s)
-			if ctx.Err() != nil {
-				return
-			}
-			emit(Event{Kind: "reconnecting", Message: "隧道中断，正在重新连接：" + s.Err().Error(), Entries: t.statuses()})
-			continue
+		round, stop := context.WithCancel(ctx)
+		t.mu.Lock()
+		c := t.config.Tunnel
+		t.redial = stop
+		t.mu.Unlock()
+		addresses := make([]string, len(c.Relays))
+		for i, r := range c.Relays {
+			addresses[i] = r.address()
 		}
+		mode, _ := c.scheduler()
+		capacities, _ := c.capacities()
+		s, err := multipath.DialTunnel(round, addresses, c.TransportKey, mode, capacities)
+		if err == nil {
+			t.hold(round, s)
+			err = s.Err()
+		}
+		replaced := round.Err() != nil
+		stop()
 		if ctx.Err() != nil {
 			return
 		}
+		if s != nil || replaced {
+			delay, attempt = tunnelRetryBase, 0
+			if !replaced {
+				emit(Event{Kind: "reconnecting", Message: "隧道中断，正在重新连接：" + err.Error(), Entries: t.statuses()})
+			}
+			continue
+		}
 		emit(Event{Kind: "reconnecting", Message: err.Error(), RetryAttempt: attempt, RetryAfterSeconds: int((delay + time.Second - 1) / time.Second), Entries: t.statuses()})
 		select {
+		case <-round.Done():
 		case <-ctx.Done():
 			return
 		case <-time.After(delay):
@@ -200,24 +264,58 @@ func (t *tunnel) maintain(ctx context.Context) {
 	}
 }
 
+// udpRetryTicks spaces attempts for an entry whose UDP is not available yet,
+// for example because the Landing has not fetched a new route.
+const udpRetryTicks = 5
+
 func (t *tunnel) hold(ctx context.Context, s *multipath.Session) {
 	defer s.Close()
 	t.setSession(s)
 	defer t.setSession(nil)
-	for _, e := range t.entries {
-		if !e.UDP {
-			continue
+	var udp sync.WaitGroup
+	defer udp.Wait()
+	started := map[*tunnelEntry]bool{}
+	startUDP := func() {
+		for _, e := range t.list() {
+			if e.UDP && !started[e] && e.ctx.Err() == nil {
+				started[e] = true
+				udp.Add(1)
+				go func() { defer udp.Done(); e.serveUDP(ctx, s) }()
+			}
 		}
+	}
+	startUDP()
+	t.emitStats("listening", s)
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			s.Close()
+			return
+		case <-s.Done():
+			return
+		case <-ticker.C:
+			startUDP()
+			t.emitStats("stats", s)
+		}
+	}
+}
+
+// serveUDP runs the UDP side of one entry on one Session.
+func (e *tunnelEntry) serveUDP(ctx context.Context, s *multipath.Session) {
+	warned := false
+	for {
 		u, err := multipath.StartClientUOTRoute(s, e.address(), e.Route)
-		if err != nil {
-			e.fail(err)
-			emit(Event{Kind: "warning", Message: fmt.Sprintf("入口 %s 的 UDP 未启用：%v", e.label(), err)})
-			continue
-		}
-		e.mu.Lock()
-		e.udp = u
-		e.mu.Unlock()
-		defer func() {
+		if err == nil {
+			e.mu.Lock()
+			e.udp = u
+			e.mu.Unlock()
+			select {
+			case <-ctx.Done():
+			case <-s.Done():
+			case <-e.ctx.Done():
+			}
 			u.Close()
 			last := u.Snapshot()
 			e.mu.Lock()
@@ -225,19 +323,21 @@ func (t *tunnel) hold(ctx context.Context, s *multipath.Session) {
 			e.udpSent += last.Sent
 			e.udpReceived += last.Received
 			e.mu.Unlock()
-		}()
-	}
-	t.emitStats("listening", s)
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
+			return
+		}
+		if !warned && s.Err() == nil && ctx.Err() == nil {
+			warned = true
+			e.fail(fmt.Errorf("UDP 未启用：%w", err))
+			emit(Event{Kind: "warning", Message: fmt.Sprintf("入口 %s 的 UDP 未启用，会自动重试：%v", e.label(), err)})
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-s.Done():
 			return
-		case <-ticker.C:
-			t.emitStats("stats", s)
+		case <-e.ctx.Done():
+			return
+		case <-time.After(udpRetryTicks * time.Second):
 		}
 	}
 }
@@ -245,7 +345,7 @@ func (t *tunnel) hold(ctx context.Context, s *multipath.Session) {
 func (t *tunnel) emitStats(kind string, session *multipath.Session) {
 	s := session.Snapshot()
 	var connections int64
-	for _, e := range t.entries {
+	for _, e := range t.list() {
 		connections += e.active.Load()
 	}
 	emit(Event{SchedulerStats: s.SchedulerStats, Kind: kind, Entries: t.statuses(), Paths: s.Paths, Connections: connections, Sent: int64(s.Sent), Received: int64(s.Received), PathStats: s.PathStats, ReorderBytes: s.ReorderBytes, ReorderPeak: s.ReorderPeak, PendingBytes: s.PendingBytes, Retransmits: s.Retransmits, WindowWaits: s.WindowWaits, ReceiveCredit: s.ReceiveCredit, ReceiveAllocated: s.ReceiveAllocated, WindowTarget: s.WindowTarget, StreamAllowance: s.StreamAllowance, SessionRefillTarget: s.SessionRefillTarget, ReceivePressure: s.ReceivePressure, CreditRTTMS: s.CreditRTTMS, CreditBaseRTTMS: s.CreditBaseRTTMS, DemandStreams: s.DemandStreams, BulkStreams: s.BulkStreams, ReadyFrames: s.ReadyFrames, Resources: &s.Resources, Lifecycle: &s.Lifecycle, Version: multipath.Version, SourceID: multipath.SourceID, WireProtocol: multipath.WireProtocol})
@@ -268,23 +368,47 @@ func (c countedLocal) Write(p []byte) (int, error) {
 	return n, err
 }
 
-func (t *tunnel) serve(ctx context.Context, e *tunnelEntry) error {
+// serve owns the TCP port of one entry until the entry is cancelled. A port in
+// use by another program is reported and retried; other entries keep working.
+func (t *tunnel) serve(e *tunnelEntry) {
 	var workers sync.WaitGroup
 	defer workers.Wait()
 	slots := make(chan struct{}, multipath.MaxStreams)
+	for reported := false; e.ctx.Err() == nil; {
+		l, err := multipath.PlainListen(e.ctx, e.address())
+		if err == nil {
+			reported = false
+			stop := context.AfterFunc(e.ctx, func() { l.Close() })
+			err = t.accept(e, l, slots, &workers)
+			stop()
+			l.Close()
+		}
+		if e.ctx.Err() != nil {
+			return
+		}
+		if !reported {
+			reported = true
+			e.fail(fmt.Errorf("本地端口 %d 不可用：%w", e.ListenPort, err))
+			emit(Event{Kind: "warning", Message: fmt.Sprintf("入口 %s 的本地端口 %d 不可用，会自动重试：%v", e.label(), e.ListenPort, err)})
+		}
+		select {
+		case <-e.ctx.Done():
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func (t *tunnel) accept(e *tunnelEntry, l net.Listener, slots chan struct{}, workers *sync.WaitGroup) error {
 	for {
-		conn, err := e.listener.Accept()
+		conn, err := l.Accept()
 		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if !multipath.TemporaryAcceptError(err) {
-				return fmt.Errorf("入口 %s: %w", e.label(), err)
+			if e.ctx.Err() != nil || !multipath.TemporaryAcceptError(err) {
+				return err
 			}
 			e.fail(err)
 			select {
-			case <-ctx.Done():
-				return nil
+			case <-e.ctx.Done():
+				return err
 			case <-time.After(100 * time.Millisecond):
 			}
 			continue
@@ -300,29 +424,43 @@ func (t *tunnel) serve(ctx context.Context, e *tunnelEntry) error {
 		go func() {
 			defer workers.Done()
 			defer func() { <-slots }()
-			defer conn.Close()
-			stop := context.AfterFunc(ctx, func() { conn.Close() })
-			defer stop()
-			local, ok := conn.(multipath.HalfConn)
-			if !ok {
-				return
-			}
-			e.active.Add(1)
-			defer e.active.Add(-1)
-			session, err := t.current(ctx)
-			if err == nil {
-				session.NoteLocalConnection(1)
-				defer session.NoteLocalConnection(-1)
-				var stream *multipath.Stream
-				if stream, err = session.OpenRoute(ctx, e.Route); err == nil {
-					e.opened.Add(1)
-					multipath.Bridge(ctx, countedLocal{local, e}, stream, connectionIdle)
-					err = stream.RouteError()
-				}
-			}
-			if err != nil && ctx.Err() == nil {
-				e.fail(err)
-			}
+			t.forward(e, conn)
 		}()
 	}
+}
+
+func (t *tunnel) forward(e *tunnelEntry, conn net.Conn) {
+	defer conn.Close()
+	stop := context.AfterFunc(e.ctx, func() { conn.Close() })
+	defer stop()
+	local, ok := conn.(multipath.HalfConn)
+	if !ok {
+		return
+	}
+	e.active.Add(1)
+	defer e.active.Add(-1)
+	session, err := t.current(e.ctx)
+	if err == nil {
+		session.NoteLocalConnection(1)
+		defer session.NoteLocalConnection(-1)
+		var stream *multipath.Stream
+		if stream, err = session.OpenRoute(e.ctx, e.Route); err == nil {
+			e.opened.Add(1)
+			multipath.Bridge(e.ctx, countedLocal{local, e}, stream, connectionIdle)
+			err = stream.RouteError()
+		}
+	}
+	if err != nil && e.ctx.Err() == nil {
+		e.fail(routeMessage(err))
+	}
+}
+
+func routeMessage(err error) error {
+	switch {
+	case errors.Is(err, multipath.ErrRouteUnknown):
+		return errors.New("隧道出口还没有这个落地")
+	case errors.Is(err, multipath.ErrRouteUnreachable):
+		return errors.New("隧道出口连不上这个落地")
+	}
+	return err
 }

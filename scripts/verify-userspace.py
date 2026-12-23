@@ -255,25 +255,22 @@ def main() -> None:
                     raise ValueError('Packaged App sections differ from frozen-source rebuild: '+arch)
                 reproduced['darwin-'+goarch]={'engine_sections':macho_sections(thin),'app_sections':macho_sections(thin_ui),
                     'comparison':'all Mach-O sections including executable code and constant data; excludes signatures/link-edit/UUID'}
-            for name in ['README.zh-CN.md','VALIDATION.md','tcp-profile.example.json','userspace-profile.example.json']:
+            for name in ['README.zh-CN.md','VALIDATION.md','tunnel.example.json']:
                 if (resources/name).read_bytes()!=files['macos/'+name]:
                     raise ValueError('Packaged documentation/example differs: '+name)
-            for name in ['DEPLOYMENT.zh-CN.md','PROTOCOL.md','PROVISIONING.md','VALIDATION.md','ADAPTIVE-FLOW-CONTROL.md','MPX3-CREDIT.md','SCHEDULER-MODES.md','REV2-SHARED-CREDIT.md']:
+            for name in ['TUNNEL-2.0.0.zh-CN.md','DEPLOYMENT.zh-CN.md','PROTOCOL.md','PROVISIONING.md','VALIDATION.md','ADAPTIVE-FLOW-CONTROL.md','MPX3-CREDIT.md','SCHEDULER-MODES.md','REV2-SHARED-CREDIT.md']:
                 if (resources/'docs/userspace'/name).read_bytes()!=files['docs/userspace/'+name]:
                     raise ValueError('Packaged protocol/deployment documentation differs')
-            # v1.1.2 intentionally removes the macOS Native MPTCP fallback.
-            # Keep the legacy schema2 example as a negative compatibility test:
-            # accepting it would silently re-enable an unavailable transport.
-            legacy=subprocess.run([str(engine),'validate'],input=files['macos/tcp-profile.example.json'],capture_output=True)
+            legacy=subprocess.run([str(engine),'validate'],input=json.dumps({'schema_version':3,'mode':'userspace_multipath'}).encode(),capture_output=True)
             if legacy.returncode==0:
-                raise ValueError('Removed schema2 Native MPTCP example was accepted')
-            invalid=subprocess.run([str(engine),'validate'],input=files['macos/userspace-profile.example.json'],capture_output=True)
+                raise ValueError('1.x Profile was accepted')
+            invalid=subprocess.run([str(engine),'validate'],input=files['macos/tunnel.example.json'],capture_output=True)
             if invalid.returncode==0:
                 raise ValueError('Placeholder transport key accepted')
-            profile=json.loads(files['macos/userspace-profile.example.json']);profile['transport_key']='0a'*32
+            profile=json.loads(files['macos/tunnel.example.json']);profile['tunnel']['transport_key']='0a'*32
             run([str(engine),'validate'],input=json.dumps(profile).encode())
             checks.extend(['read-only DMG and strict code signature with BUILDINFO-matched designated requirement','embedded Sparkle framework and pinned public update key',
-                'ARM and x86_64 packaged engine execution','App and engine section-identical rebuilds from frozen source','schema2 Native rejection, userspace schema3 acceptance, and placeholder rejection',
+                'ARM and x86_64 packaged engine execution','App and engine section-identical rebuilds from frozen source','1.x Profile rejection, tunnel schema4 acceptance, and placeholder rejection',
                 'packaged documentation equals frozen source','frozen Keychain Broker hash/signature/universal architecture'])
         finally:
             run(['hdiutil','detach',str(mount)])

@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"net"
-	"strings"
 	"testing"
 	"time"
 
@@ -29,19 +28,19 @@ func validTunnel(t *testing.T) TunnelConfig {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return TunnelConfig{SchemaVersion: tunnelSchema, Kind: tunnelKind, TransportKey: key, SchedulerMode: "auto",
-		Relays:  []Relay{{Host: "192.0.2.1", Port: 8849}, {Host: "192.0.2.2", Port: 8849}},
-		Entries: []Entry{{Route: "hkbn", ListenPort: 11001}, {Route: "hkt", ListenPort: 11002, UDP: true}}}
+	return TunnelConfig{SchemaVersion: tunnelSchema, Kind: tunnelKind,
+		Tunnel:   Tunnel{TransportKey: key, SchedulerMode: "auto", Relays: []Relay{{Host: "192.0.2.1", Port: 8849}, {Host: "192.0.2.2", Port: 8849}}},
+		Landings: Landings{Entries: []Entry{{Route: "hkbn", ListenPort: 11001}, {Route: "hkt", ListenPort: 11002, UDP: true}}}}
 }
 
 func TestTunnelConfigValidation(t *testing.T) {
 	c := validTunnel(t)
 	b, _ := json.Marshal(c)
-	if _, err := readTunnel(strings.NewReader(string(b))); err != nil {
+	if _, err := readTunnel(b); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := c.selectEntries([]string{"hkt"}); err != nil || len(got.Entries) != 1 || got.Entries[0].Route != "hkt" {
-		t.Fatalf("select: %+v %v", got.Entries, err)
+	if got, err := c.selectEntries([]string{"hkt"}); err != nil || len(got.Landings.Entries) != 1 || got.Landings.Entries[0].Route != "hkt" {
+		t.Fatalf("select: %+v %v", got.Landings.Entries, err)
 	}
 	if _, err := c.selectEntries([]string{"none"}); err == nil {
 		t.Fatal("unknown entry selected")
@@ -49,21 +48,20 @@ func TestTunnelConfigValidation(t *testing.T) {
 	for name, mutate := range map[string]func(*TunnelConfig){
 		"old schema":        func(c *TunnelConfig) { c.SchemaVersion = 3 },
 		"kind":              func(c *TunnelConfig) { c.Kind = "bundle" },
-		"key":               func(c *TunnelConfig) { c.TransportKey = "x" },
-		"no relays":         func(c *TunnelConfig) { c.Relays = nil },
-		"duplicate relay":   func(c *TunnelConfig) { c.Relays = append(c.Relays, c.Relays[0]) },
-		"no entries":        func(c *TunnelConfig) { c.Entries = nil },
-		"duplicate port":    func(c *TunnelConfig) { c.Entries[1].ListenPort = 11001 },
-		"duplicate route":   func(c *TunnelConfig) { c.Entries[1].Route = "hkbn" },
-		"weighted capacity": func(c *TunnelConfig) { c.SchedulerMode = "weighted" },
-		"loop":              func(c *TunnelConfig) { c.Relays[0] = Relay{Host: "127.0.0.1", Port: 11001} },
+		"key":               func(c *TunnelConfig) { c.Tunnel.TransportKey = "x" },
+		"no relays":         func(c *TunnelConfig) { c.Tunnel.Relays = nil },
+		"duplicate relay":   func(c *TunnelConfig) { c.Tunnel.Relays = append(c.Tunnel.Relays, c.Tunnel.Relays[0]) },
+		"duplicate port":    func(c *TunnelConfig) { c.Landings.Entries[1].ListenPort = 11001 },
+		"duplicate route":   func(c *TunnelConfig) { c.Landings.Entries[1].Route = "hkbn" },
+		"weighted capacity": func(c *TunnelConfig) { c.Tunnel.SchedulerMode = "weighted" },
+		"loop":              func(c *TunnelConfig) { c.Tunnel.Relays[0] = Relay{Host: "127.0.0.1", Port: 11001} },
 	} {
 		b := c
-		b.Relays = append([]Relay(nil), c.Relays...)
-		b.Entries = append([]Entry(nil), c.Entries...)
+		b.Tunnel.Relays = append([]Relay(nil), c.Tunnel.Relays...)
+		b.Landings.Entries = append([]Entry(nil), c.Landings.Entries...)
 		mutate(&b)
 		raw, _ := json.Marshal(b)
-		if _, err := readTunnel(strings.NewReader(string(raw))); err == nil {
+		if _, err := readTunnel(raw); err == nil {
 			t.Errorf("%s accepted", name)
 		}
 	}
@@ -106,12 +104,12 @@ func TestTunnelSurvivesLandingRestart(t *testing.T) {
 		routes = append(routes, multipath.Route{Name: name, TCP: l.Addr().String()})
 	}
 	c := validTunnel(t)
-	c.Entries[1].UDP = false
-	c.Entries[0].ListenPort, c.Entries[1].ListenPort = freePort(t), freePort(t)
+	c.Landings.Entries[1].UDP = false
+	c.Landings.Entries[0].ListenPort, c.Landings.Entries[1].ListenPort = freePort(t), freePort(t)
 	landing := freePort(t)
-	c.Relays = []Relay{{Host: "127.0.0.1", Port: landing}}
+	c.Tunnel.Relays = []Relay{{Host: "127.0.0.1", Port: landing}}
 	start := func() func() {
-		srv, err := multipath.NewTunnelServer(ctx, c.TransportKey, routes, 4, multipath.SchedulerAuto)
+		srv, err := multipath.NewTunnelServer(ctx, c.Tunnel.TransportKey, routes, 4, multipath.SchedulerAuto)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -123,15 +121,15 @@ func TestTunnelSurvivesLandingRestart(t *testing.T) {
 		return func() { l.Close(); srv.Close() }
 	}
 	stop := start()
-	done := make(chan error, 1)
-	go func() { done <- runTunnel(ctx, c) }()
+	done, updates := make(chan error, 1), make(chan TunnelConfig)
+	go func() { done <- runTunnel(ctx, c, updates) }()
 	check := func() {
 		t.Helper()
 		for i, name := range []string{"hkbn", "hkt"} {
 			var got string
 			var err error
 			for range 50 { // the local port opens a moment after start
-				if got, err = tunnelRequest(c.Entries[i].ListenPort); err == nil {
+				if got, err = tunnelRequest(c.Landings.Entries[i].ListenPort); err == nil {
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -147,10 +145,40 @@ func TestTunnelSurvivesLandingRestart(t *testing.T) {
 	restarted := time.AfterFunc(700*time.Millisecond, func() { stop = start() })
 	defer restarted.Stop()
 	began := time.Now()
-	if got, err := tunnelRequest(c.Entries[1].ListenPort); err != nil || got != "hkt:hi" {
+	if got, err := tunnelRequest(c.Landings.Entries[1].ListenPort); err != nil || got != "hkt:hi" {
 		t.Fatalf("request during restart: %q %v after %v", got, err, time.Since(began))
 	}
 	t.Logf("recovered in %v", time.Since(began))
+	check()
+
+	// A landing change must not disturb the tunnel or another entry.
+	kept, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", c.Landings.Entries[0].ListenPort))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer kept.Close()
+	kept.SetDeadline(time.Now().Add(10 * time.Second))
+	echo := func(want string) {
+		t.Helper()
+		io.WriteString(kept, "ping")
+		b := make([]byte, len(want))
+		if _, err := io.ReadFull(kept, b); err != nil || string(b) != want {
+			t.Fatalf("kept connection: %q %v", b, err)
+		}
+	}
+	echo("hkbn:ping")
+	oldPort := c.Landings.Entries[1].ListenPort
+	c.Landings.Entries = []Entry{c.Landings.Entries[0], {Route: "hkt", ListenPort: freePort(t)}}
+	c.Landings.Entries[0].Name = "renamed"
+	updates <- c
+	check()
+	echo("ping")
+	if _, err := tunnelRequest(oldPort); err == nil {
+		t.Fatal("the old port is still open")
+	}
+	// A new tunnel part redials and keeps serving.
+	c.Tunnel.SchedulerMode = "aggregate"
+	updates <- c
 	check()
 	cancel()
 	select {

@@ -200,7 +200,9 @@ type Server struct {
 	key                                  []byte
 	backend                              string
 	single                               serverRoute // backend of a server without a route table
-	routes                               map[string]*serverRoute
+	tunnel                               bool
+	routes                               atomic.Pointer[map[string]*serverRoute]
+	routeUpdate                          sync.Mutex
 	bulkBackends                         atomic.Int64
 	maxSessions                          int
 	schedulerDefault                     SchedulerMode
@@ -247,7 +249,7 @@ func newServer(ctx context.Context, token, backend string, maxSessions int, requ
 		return nil, err
 	}
 	child, cancel := context.WithCancel(ctx)
-	return &Server{ctx: child, cancel: cancel, key: key, backend: backend, single: serverRoute{tcp: backend}, maxSessions: maxSessions, schedulerDefault: mode, relays: newRelayShare(), sessions: make(map[sessionID]*Session), handshakes: make(map[net.Conn]bool)}, nil
+	return &Server{ctx: child, cancel: cancel, key: key, backend: backend, single: serverRoute{routeCounters: &routeCounters{}, tcp: &target{addrs: []string{backend}}}, maxSessions: maxSessions, schedulerDefault: mode, relays: newRelayShare(), sessions: make(map[sessionID]*Session), handshakes: make(map[net.Conn]bool)}, nil
 }
 
 func (srv *Server) session(id sessionID) *Session {
@@ -339,7 +341,7 @@ func (srv *Server) attach(c net.Conn) error {
 	key := srv.key
 	if productMux {
 		key = productServiceKey(key)
-	} else if err == nil && srv.routes != nil {
+	} else if err == nil && srv.tunnel {
 		err = ErrProtocol // a tunnel Landing serves no raw or older clients
 	}
 	var h incomingHandshake

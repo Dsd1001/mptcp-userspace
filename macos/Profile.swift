@@ -7,93 +7,11 @@ struct ProfileError: LocalizedError {
     var errorDescription: String? { text }
 }
 
-struct RelayRow: Codable, Identifiable {
-    var id: UUID = UUID()
-    var host: String
-    var port: Int
-    var download_mbps: Double? = nil
-    var upload_mbps: Double? = nil
-    enum CodingKeys: String, CodingKey { case host, port, download_mbps, upload_mbps }
-}
-
 enum SchedulerPolicy: String, CaseIterable, Identifiable {
     case auto, aggregate, protect, weighted
     var id: String { rawValue }
     var title: String {
         switch self { case .auto: return "Auto"; case .aggregate: return "Aggregate"; case .protect: return "Protect"; case .weighted: return "Weighted" }
-    }
-    var explanation: String {
-        switch self {
-        case .auto: return "自动判断线路质量，在聚合与保护策略间切换。"
-        case .aggregate: return "适合质量接近的线路，优先聚合吞吐。"
-        case .protect: return "隔离明显慢路，优先有序吞吐与稳定性。"
-        case .weighted: return "按每条 Relay 配置的带宽能力分配；故障、RTT 和队列保护仍实时生效。"
-        }
-    }
-}
-
-struct Profile: Codable {
-    var schema_version: Int
-    var mode: String
-    var listen_port: Int
-    var relays: [RelayRow]
-    var udp_enabled: Bool?
-    var tcp_enabled: Bool?
-    var transport_key: String?
-    var scheduler_mode: String? = nil
-    var uot_enabled: Bool? = nil
-    var schedulerMode: String { scheduler_mode ?? SchedulerPolicy.auto.rawValue }
-    var userspace: Bool { schema_version == 3 && mode == "userspace_multipath" }
-    func validate() throws {
-        guard userspace else {
-            throw ProfileError("v1.1.2 只支持 MPX/4 Userspace；旧 Native MPTCP 配置不能自动转换，请配置 Landing 的 Transport Key 和 Relay")
-        }
-        guard (1024...65535).contains(listen_port), (2...8).contains(relays.count) else {
-            throw ProfileError("检查本地端口和 Relay 数量（2–8 条）")
-        }
-        if userspace {
-            guard SchedulerPolicy(rawValue:schedulerMode) != nil else { throw ProfileError("调度策略仅支持 auto、aggregate、protect、weighted") }
-            let key = transport_key ?? ""
-            guard key.utf8.count == 64, key.utf8.allSatisfy({ (48...57).contains($0) || (65...70).contains($0) || (97...102).contains($0) }) else {
-                throw ProfileError("请输入 Landing 生成的 64 位十六进制传输密钥，不是 SS 密码")
-            }
-        }
-        guard !((udp_enabled ?? false) && (uot_enabled ?? false)) else { throw ProfileError("原生 UDP 与 UoT 只能启用一个") }
-        guard (tcp_enabled ?? true) || (udp_enabled ?? false) || (uot_enabled ?? false) else { throw ProfileError("TCP、原生 UDP 和 UoT 至少启用一个") }
-        var identities = Set<String>()
-        for (index, relay) in relays.enumerated() {
-            let parts = relay.host.split(separator: ".", omittingEmptySubsequences: false)
-            let identity = "\(relay.host):\(relay.port)"
-            guard parts.count == 4,
-                  parts.allSatisfy({UInt8($0) != nil && ($0 == "0" || !$0.hasPrefix("0"))}),
-                  let first = parts.first.flatMap({UInt8($0)}), first < 224,
-                  relay.host != "0.0.0.0", (1...65535).contains(relay.port), identities.insert(identity).inserted else {
-                throw ProfileError("Relay 需要有效且不重复的单播 IPv4:端口")
-            }
-            guard !(relay.host.hasPrefix("127.") && relay.port == listen_port) else { throw ProfileError("Relay 不能指向本地转发入口") }
-            if let down = relay.download_mbps {
-                guard Self.validWeightedMbps(down) else { throw ProfileError("Relay \(index + 1) 下行带宽需为 0.1–6553.5 Mbps，最多 1 位小数") }
-            }
-            if let up = relay.upload_mbps {
-                guard Self.validWeightedMbps(up) else { throw ProfileError("Relay \(index + 1) 上行带宽需为 0.1–6553.5 Mbps，最多 1 位小数") }
-            }
-            if userspace && schedulerMode == SchedulerPolicy.weighted.rawValue && relay.download_mbps == nil {
-                throw ProfileError("Weighted 模式下 Relay \(index + 1) 的下行 Mbps 必填；上行留空时自动估算")
-            }
-        }
-    }
-    static func validWeightedMbps(_ value: Double) -> Bool {
-        guard value.isFinite, value >= 0.1, value <= 6553.5 else { return false }
-        return abs((value * 10).rounded() - value * 10) < 0.000001
-    }
-}
-
-extension Profile {
-    // The same key-free representation is used by save and the preference tests.
-    func preferenceData() throws -> Data {
-        var ordinary = self
-        ordinary.transport_key = nil
-        return try JSONEncoder().encode(ordinary)
     }
 }
 
@@ -209,17 +127,21 @@ struct LifecycleMetric: Decodable {
     var event_sequence: UInt64
     var events: [TransportEventMetric]?
 }
+// What the engine reports for one local entry.
+struct EntryStatus: Decodable {
+    var route: String
+    var name: String
+    var listen_port: Int
+    var connections: Int
+    var udp_flows: Int?
+    var sent: Int64
+    var received: Int64
+    var opened: UInt64
+    var failed: UInt64?
+    var last_error: String?
+}
 struct EngineEvent: Decodable {
-    var profile_id: String?
-    var profile_name: String?
-    var bundle_id: String?
-    var bundle_name: String?
-    var listen_port: Int?
-    var total_profiles: Int?
-    var active_profiles: Int?
-    var connecting_profiles: Int?
-    var reconnecting_profiles: Int?
-    var failed_profiles: Int?
+    var entries: [EntryStatus]?
     var retry_after_seconds: Int?
     var retry_attempt: Int?
     var configured_scheduler_mode: String?
@@ -255,163 +177,89 @@ struct EngineEvent: Decodable {
     var lifecycle: LifecycleMetric?
 }
 
-// Only the transport secret goes in Keychain. Ordinary Relay/UI preferences
-// remain in UserDefaults without the key. No silent plaintext fallback exists.
-enum TransportKeyStore {
-    static func save(_ value: String) throws {
-        try KeychainBrokerClient.save(Data(value.utf8), slot: .userspaceTransport)
+// The 2.0 configuration: the shared tunnel, and the landings behind it. The
+// engine is the authority on whether it is valid.
+struct TunnelConfig: Codable, Equatable {
+    struct Relay: Codable, Equatable {
+        var host: String
+        var port: Int
+        var download_mbps: Double?
+        var upload_mbps: Double?
     }
-
-    static func load() throws -> String? {
-        guard let data = try KeychainBrokerClient.load(.userspaceTransport),
-              let value = String(data: data, encoding: .utf8) else { return nil }
-        return value
+    struct Tunnel: Codable, Equatable {
+        var revision: String?
+        var transport_key: String
+        var scheduler_mode: String?
+        var relays: [Relay]
     }
-}
-
-
-// Versioned full-client provisioning response. The provisioning URL and
-// transport key are credentials; neither is stored in UserDefaults or logs.
-struct RelayProvisioningPayload: Codable {
-    var schema_version: Int
-    var profile_id: String? = nil
-    var revision: String?
-    var display_name: String?
-    var mode: String
-    var listen_port: Int
-    var scheduler_mode: String?
-    var tcp_enabled: Bool
-    var udp_enabled: Bool
-    var uot_enabled: Bool? = nil
-    var background_resident: Bool?
-    var transport_key: String?
-    var relays: [RelayRow]
-
-    func validatedProfile() throws -> Profile {
-        guard schema_version == 1 else { throw ProfileError("Provisioning API schema_version 仅支持 1") }
-        if let revision, revision.utf8.count > 128 { throw ProfileError("Provisioning revision 过长") }
-        if let display_name, display_name.utf8.count > 128 { throw ProfileError("Provisioning display_name 过长") }
-        guard mode == "userspace_multipath" else { throw ProfileError("Provisioning 配置的 Native MPTCP 模式已移除，请在服务器上改为 userspace_multipath") }
-        let p = Profile(
-            schema_version: 3,
-            mode: mode,
-            listen_port: listen_port,
-            relays: relays,
-            udp_enabled: udp_enabled,
-            tcp_enabled: tcp_enabled,
-            transport_key: transport_key,
-            scheduler_mode: scheduler_mode ?? SchedulerPolicy.auto.rawValue,
-            uot_enabled: uot_enabled
-        )
-        try p.validate()
-        return p
+    struct Entry: Codable, Equatable, Identifiable {
+        var route: String
+        var name: String?
+        var listen_port: Int
+        var udp: Bool?
+        var id: String { route }
+        var label: String { (name ?? "").isEmpty ? route : name! }
     }
-}
-
-
-struct RelayProvisioningBundlePayload: Codable {
+    struct Landings: Codable, Equatable {
+        var revision: String?
+        var entries: [Entry]
+    }
     var schema_version: Int
     var kind: String
-    var bundle_id: String
-    var revision: String
-    var display_name: String
-    var mode: String
-    var profiles: [RelayProvisioningPayload]
+    var id: String?
+    var name: String?
+    var tunnel: Tunnel
+    var landings: Landings
 
-    func validate() throws {
-        guard schema_version == 2, kind == "bundle" else { throw ProfileError("Provisioning Bundle 仅支持 schema_version=2 / kind=bundle") }
-        guard !bundle_id.isEmpty, bundle_id.utf8.count <= 128, revision.utf8.count <= 128, display_name.utf8.count <= 128 else { throw ProfileError("Provisioning Bundle 标识、名称或 Revision 无效") }
-        guard mode == "single_select" || mode == "parallel" else { throw ProfileError("Bundle mode 仅支持 single_select 或 parallel") }
-        guard (1...32).contains(profiles.count) else { throw ProfileError("Bundle 需要包含 1–32 个 Profile") }
-        var ids = Set<String>()
-        var ports: [Int:String] = [:]
-        for payload in profiles {
-            guard payload.schema_version == 1, let id = payload.profile_id, !id.isEmpty, id.utf8.count <= 128, ids.insert(id).inserted else { throw ProfileError("Bundle Profile ID 必须非空且唯一") }
-            _ = try payload.validatedProfile()
-            if mode == "parallel" {
-                if let other = ports[payload.listen_port] { throw ProfileError("并行 Bundle 端口冲突：\(other) 与 \(payload.display_name ?? id) 都使用 \(payload.listen_port)") }
-                ports[payload.listen_port] = payload.display_name ?? id
-            }
+    static func parse(_ data: Data) throws -> TunnelConfig {
+        struct Header: Decodable { var schema_version: Int?; var kind: String? }
+        guard data.count <= RelayProvisioningClient.maximumResponseBytes, let header = try? JSONDecoder().decode(Header.self, from: data) else {
+            throw ProfileError("配置不是有效的 JSON")
         }
-    }
-
-    func selectedProfiles(ids: Set<String>) throws -> [RelayProvisioningPayload] {
-        try validate()
-        var wanted = ids
-        if wanted.isEmpty {
-            if mode == "single_select", let first = profiles.first?.profile_id { wanted = [first] }
-            else { wanted = Set(profiles.compactMap(\.profile_id)) }
+        guard header.schema_version == 4, header.kind == "tunnel" else {
+            throw ProfileError("这是 1.x 的配置。2.0 需要使用 Provision「隧道」页的设备同步地址")
         }
-        if mode == "single_select" && wanted.count != 1 { throw ProfileError("单配置选择模式必须且只能选择 1 个 Profile") }
-        guard !wanted.isEmpty else { throw ProfileError("至少选择 1 个 Profile") }
-        let available = Set(profiles.compactMap(\.profile_id))
-        guard wanted.isSubset(of: available) else { throw ProfileError("本机保存的 Profile 选择已不在当前 Bundle 中，请重新选择") }
-        var ports: [Int:String] = [:]
-        let result = profiles.filter { payload in payload.profile_id.map(wanted.contains) ?? false }
-        for payload in result {
-            let title = payload.display_name ?? payload.profile_id ?? "Profile"
-            if let other = ports[payload.listen_port] { throw ProfileError("所选 Profile 端口冲突：\(other) 与 \(title) 都使用 \(payload.listen_port)") }
-            ports[payload.listen_port] = title
-        }
-        return result
+        do { return try JSONDecoder().decode(TunnelConfig.self, from: data) }
+        catch { throw ProfileError("隧道配置内容不完整") }
+    }
+
+    var revision: String { "\(tunnel.revision ?? "")-\(landings.revision ?? "")" }
+
+    // Leaves out the landings this Mac has switched off. One line, because the
+    // engine reads a stream of documents.
+    func engineInput(disabled: Set<String>) throws -> Data {
+        var copy = self
+        copy.landings.entries.removeAll { disabled.contains($0.route) }
+        return try JSONEncoder().encode(copy) + Data([10])
     }
 }
 
-enum RelayProvisioningDocument {
-    case profile(RelayProvisioningPayload)
-    case bundle(RelayProvisioningBundlePayload)
-}
-
-struct RelayProvisioningFetchResult {
-    var document: RelayProvisioningDocument
-    var responseData: Data
-}
-
-struct ManagedProvisioningCachedDocument {
-    var document: RelayProvisioningDocument
-    var fetchedAt: Date
-    var selectedProfileIDs: Set<String>
-}
-
-struct ManagedProvisioningCachePolicy {
-    static let refreshInterval: TimeInterval = 48 * 60 * 60
-    static let retryDelays: [TimeInterval] = [60, 5 * 60, 30 * 60, 3 * 60 * 60]
-
-    static func refreshDue(fetchedAt: Date, now: Date = Date()) -> Bool {
-        now.timeIntervalSince(fetchedAt) >= refreshInterval
+// An imported configuration file contains the tunnel key, so it is kept in the
+// Keychain and never in UserDefaults.
+enum ImportedTunnelStore {
+    static func save(_ config: TunnelConfig) throws {
+        try KeychainBrokerClient.save(try JSONEncoder().encode(config), slot: .userspaceTransport)
     }
-
-    static func refreshDelay(fetchedAt: Date, now: Date = Date()) -> TimeInterval {
-        max(0, refreshInterval - now.timeIntervalSince(fetchedAt))
+    static func load() throws -> TunnelConfig? {
+        guard let data = try KeychainBrokerClient.load(.userspaceTransport) else { return nil }
+        return try? TunnelConfig.parse(data) // 1.x kept a bare key here
     }
-
-    static func retryDelay(attempt: Int) -> TimeInterval {
-        retryDelays[min(max(attempt, 0), retryDelays.count - 1)]
-    }
-
-    static func shouldApplyRefreshImmediately(runtimeActive: Bool) -> Bool {
-        !runtimeActive
-    }
+    static func delete() throws { try KeychainBrokerClient.delete(.userspaceTransport) }
 }
 
-private struct ManagedProvisioningCacheRecord: Codable {
-    var schema_version: Int
-    var endpoint_fingerprint: String
-    var fetched_at: Date
-    var selected_profile_ids: [String]
-    var response_data: Data
-}
-
-enum ManagedProvisioningCacheStore {
-    private static let filename = "managed-provisioning-cache.json"
-
+// Keeps the last response as received, still encrypted with the secret that is
+// part of the URL in the Keychain.
+enum TunnelCacheStore {
+    private struct Record: Codable {
+        var endpoint_fingerprint: String
+        var fetched_at: Date
+        var response_data: Data
+    }
     private static func fingerprint(_ endpoint: String) throws -> String {
-        let url = try RelayProvisioningClient.endpointURL(endpoint)
-        let digest = SHA256.hash(data: Data(url.absoluteString.utf8))
-        return digest.map { String(format: "%02x", $0) }.joined()
+        SHA256.hash(data: Data(try RelayProvisioningClient.endpointURL(endpoint).absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
     }
-
     static func cacheURL() throws -> URL {
+        let filename = "tunnel-cache.json"
         if let override = ProcessInfo.processInfo.environment["MPTCP_DESK_CACHE_DIR"], !override.isEmpty {
             return URL(fileURLWithPath: override, isDirectory: true).appendingPathComponent(filename)
         }
@@ -420,90 +268,24 @@ enum ManagedProvisioningCacheStore {
         }
         return base.appendingPathComponent("MPTCPDesk", isDirectory: true).appendingPathComponent(filename)
     }
-
-    static func save(
-        responseData: Data,
-        endpoint: String,
-        selectedProfileIDs: Set<String>,
-        fetchedAt: Date = Date()
-    ) throws {
-        guard !responseData.isEmpty, responseData.count <= RelayProvisioningClient.maximumResponseBytes else {
-            throw ProfileError("Provisioning 本地缓存大小无效")
-        }
-        _ = try RelayProvisioningClient.decodeResponse(responseData, endpoint: endpoint)
-        let record = ManagedProvisioningCacheRecord(
-            schema_version: 1,
-            endpoint_fingerprint: try fingerprint(endpoint),
-            fetched_at: fetchedAt,
-            selected_profile_ids: Array(selectedProfileIDs).sorted(),
-            response_data: responseData
-        )
-        let url = try cacheURL()
-        let directory = url.deletingLastPathComponent()
-        try FileManager.default.createDirectory(
-            at: directory,
-            withIntermediateDirectories: true,
-            attributes: [.posixPermissions: 0o700]
-        )
-        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        let data = try encoder.encode(record)
-        try data.write(to: url, options: .atomic)
+    static func save(_ response: Data, endpoint: String, fetchedAt: Date) throws {
+        let url = try cacheURL(), directory = url.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        let record = Record(endpoint_fingerprint: try fingerprint(endpoint), fetched_at: fetchedAt, response_data: response)
+        try JSONEncoder().encode(record).write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
-
-    static func load(endpoint: String) throws -> ManagedProvisioningCachedDocument? {
+    static func load(endpoint: String) throws -> (config: TunnelConfig, fetchedAt: Date)? {
         let url = try cacheURL()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let data = try Data(contentsOf: url)
-        guard !data.isEmpty, data.count <= 1024 * 1024 else {
-            throw ProfileError("Provisioning 本地缓存损坏或过大")
-        }
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        let record = try decoder.decode(ManagedProvisioningCacheRecord.self, from: data)
-        guard record.schema_version == 1 else { throw ProfileError("Provisioning 本地缓存版本不受支持") }
+        let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: url))
         guard record.endpoint_fingerprint == (try fingerprint(endpoint)) else { return nil }
-        let document = try RelayProvisioningClient.decodeResponse(record.response_data, endpoint: endpoint)
-        return ManagedProvisioningCachedDocument(
-            document: document,
-            fetchedAt: record.fetched_at,
-            selectedProfileIDs: Set(record.selected_profile_ids)
-        )
+        return (try RelayProvisioningClient.decodeResponse(record.response_data, endpoint: endpoint), record.fetched_at)
     }
-
-    static func updateSelection(endpoint: String, selectedProfileIDs: Set<String>) throws {
-        let url = try cacheURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        let data = try Data(contentsOf: url)
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-        var record = try decoder.decode(ManagedProvisioningCacheRecord.self, from: data)
-        guard record.endpoint_fingerprint == (try fingerprint(endpoint)) else { return }
-        record.selected_profile_ids = Array(selectedProfileIDs).sorted()
-        let encoder = JSONEncoder()
-        encoder.dateEncodingStrategy = .iso8601
-        try encoder.encode(record).write(to: url, options: .atomic)
-        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-    }
-
     static func delete() throws {
         let url = try cacheURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
-        try FileManager.default.removeItem(at: url)
+        if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     }
-}
-
-struct ProvisioningProfileChoice: Identifiable {
-    var id: String
-    var name: String
-    var listenPort: Int
-    var relayCount: Int
-    var mode: String
-    var backgroundResident: Bool
-    var udpEnabled: Bool = false
-    var uotEnabled: Bool = false
 }
 
 private final class RelayProvisioningNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
@@ -537,7 +319,6 @@ private extension Data {
 }
 
 enum RelayProvisioningClient {
-    static let maximumProfileResponseBytes = 64 * 1024
     static let maximumResponseBytes = 512 * 1024
 
 
@@ -549,7 +330,7 @@ enum RelayProvisioningClient {
     }
 
     private static func decryptEnvelope(_ data: Data, url: URL) throws -> Data {
-        guard let envelope = try? JSONDecoder().decode(RelayProvisioningEncryptedEnvelope.self, from: data) else { return data }
+        guard let envelope = try? JSONDecoder().decode(RelayProvisioningEncryptedEnvelope.self, from: data) else { throw ProfileError("Provisioning 响应没有加密封装") }
         guard envelope.v == 1 else { throw ProfileError("Provisioning 加密封装版本不受支持") }
         guard let token = url.pathComponents.last, token.count == 64, let tokenData = Data(hexString: token), tokenData.count == 32 else {
             throw ProfileError("Provisioning 加密响应需要有效的 API Secret")
@@ -588,31 +369,13 @@ enum RelayProvisioningClient {
         return url
     }
 
-    static func decodeResponse(_ data: Data, endpoint: String) throws -> RelayProvisioningDocument {
+    static func decodeResponse(_ data: Data, endpoint: String) throws -> TunnelConfig {
         let url = try endpointURL(endpoint)
         guard !data.isEmpty, data.count <= maximumResponseBytes else { throw ProfileError("Provisioning API 响应为空或超过 512 KiB") }
-        let payloadData = try decryptEnvelope(data, url: url)
-        guard !payloadData.isEmpty, payloadData.count <= maximumResponseBytes else { throw ProfileError("Provisioning 解密配置为空或超过 512 KiB") }
-        struct Header: Decodable { var schema_version: Int; var kind: String? }
-        do {
-            let header = try JSONDecoder().decode(Header.self, from: payloadData)
-            if header.schema_version == 1 {
-                guard payloadData.count <= maximumProfileResponseBytes else { throw ProfileError("单 Profile Provisioning 响应超过 64 KiB") }
-                let payload = try JSONDecoder().decode(RelayProvisioningPayload.self, from: payloadData)
-                _ = try payload.validatedProfile()
-                return .profile(payload)
-            }
-            if header.schema_version == 2, header.kind == "bundle" {
-                let bundle = try JSONDecoder().decode(RelayProvisioningBundlePayload.self, from: payloadData)
-                try bundle.validate()
-                return .bundle(bundle)
-            }
-            throw ProfileError("Provisioning API schema/kind 不受支持")
-        } catch let error as ProfileError { throw error }
-        catch { throw ProfileError("Provisioning API JSON 无效：(error.localizedDescription)") }
+        return try TunnelConfig.parse(try decryptEnvelope(data, url: url))
     }
 
-    static func fetchWithResponse(endpoint: String) async throws -> RelayProvisioningFetchResult {
+    static func fetch(endpoint: String) async throws -> (config: TunnelConfig, response: Data) {
         let url = try endpointURL(endpoint)
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpMethod = "GET"
@@ -631,13 +394,8 @@ enum RelayProvisioningClient {
         defer { session.invalidateAndCancel() }
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ProfileError("Provisioning API 返回的不是 HTTP 响应") }
-        guard http.statusCode == 200 else { throw ProfileError("Provisioning API HTTP (http.statusCode)") }
-        let document = try decodeResponse(data, endpoint: endpoint)
-        return RelayProvisioningFetchResult(document: document, responseData: data)
-    }
-
-    static func fetch(endpoint: String) async throws -> RelayProvisioningDocument {
-        try await fetchWithResponse(endpoint: endpoint).document
+        guard http.statusCode == 200 else { throw ProfileError("Provisioning API HTTP \(http.statusCode)") }
+        return (try decodeResponse(data, endpoint: endpoint), data)
     }
 }
 
