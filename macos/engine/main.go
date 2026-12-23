@@ -71,7 +71,7 @@ func emit(e Event) {
 }
 
 // ManagedInput names the two Provisioning URLs. Local adds landings of this
-// device; Entries optionally limits which entries are opened.
+// device; Entries optionally limits which synced landings are opened.
 type ManagedInput struct {
 	TunnelURL  string   `json:"tunnel_url"`
 	LandingURL string   `json:"landing_url"`
@@ -91,7 +91,7 @@ func readManagedInput(data []byte) (ManagedInput, error) {
 		return in, fmt.Errorf("landing_url：%w", err)
 	}
 	for i, e := range in.Local {
-		if e.Route == "" { // only needed to select it in entries
+		if e.Route == "" { // the name in status events
 			in.Local[i].Route = fmt.Sprintf("local-%d", e.ListenPort)
 		}
 	}
@@ -107,11 +107,11 @@ func fetchManaged(ctx context.Context, m ManagedInput) (TunnelConfig, error) {
 	if err != nil {
 		return c, err
 	}
-	c.Local = m.Local
-	if err := c.validate(); err != nil {
+	if c, err = c.selectEntries(m.Entries); err != nil {
 		return c, err
 	}
-	return c.selectEntries(m.Entries)
+	c.Local = m.Local
+	return c, c.validate()
 }
 
 func main() {

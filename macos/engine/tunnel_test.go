@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"mptcp-desktop/engine/multipath"
+	"mptcp-desktop/engine/provision/provisiontest"
 )
 
 func freePort(t *testing.T) int {
@@ -100,6 +101,23 @@ func TestLocalLandings(t *testing.T) {
 	in, err := readManagedInput([]byte(`{"tunnel_url":"https://a.example.com/v1/tunnel/x","landing_url":"https://a.example.com/v1/landing/x","local":[{"listen_port":1090,"address":"192.0.2.9:22"}]}`))
 	if err != nil || in.Local[0].Route != "local-1090" {
 		t.Fatalf("%+v %v", in, err)
+	}
+}
+
+// Choosing some synced landings must not drop the ones of this device.
+func TestManagedLocalLandings(t *testing.T) {
+	c := validTunnel(t)
+	tunnel, landings := provisiontest.New(t), provisiontest.New(t)
+	tunnel.Set(map[string]any{"schema_version": 4, "kind": "tunnel", "id": "x", "name": "n", "tunnel": c.Tunnel})
+	landings.Set(map[string]any{"schema_version": 4, "kind": "landings", "id": "x", "name": "n", "landings": map[string]any{
+		"entries": []Entry{{Route: "a", ListenPort: 1081}, {Route: "b", ListenPort: 1082}}}})
+	in, err := readManagedInput([]byte(fmt.Sprintf(`{"tunnel_url":%q,"landing_url":%q,"entries":["b"],"local":[{"listen_port":1090,"address":"example.com:80"}]}`, tunnel.URL, landings.URL)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := fetchManaged(context.Background(), in)
+	if err != nil || len(got.Landings.Entries) != 1 || got.Landings.Entries[0].Route != "b" || len(got.Local) != 1 || got.Local[0].Route != "local-1090" {
+		t.Fatalf("%+v %+v %v", got.Landings.Entries, got.Local, err)
 	}
 }
 
