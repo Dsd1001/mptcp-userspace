@@ -90,6 +90,7 @@ type outbound struct {
 	sentAt, created       time.Time
 	cost                  int
 	attempts              int
+	timedOut              *carrier // last Carrier that missed the receipt deadline
 	firstDataTokenCharged bool
 }
 
@@ -156,6 +157,7 @@ type carrier struct {
 // All stream, ledger and carrier accounting lives under one mutex. Network I/O
 // and backend I/O never hold it. Readers cannot block unrelated logical flows.
 type Session struct {
+	avoidPath                                        *carrier // set only while choosing a Carrier for one retransmission
 	pathSelection                                    PathSelectionStats
 	credit                                           connectionCredit
 	closing                                          map[uint64]*Stream
@@ -1339,6 +1341,19 @@ func (s *Session) accept(st *Stream) bool {
 	return true
 }
 
+// hasAlternativeLocked reports whether DATA may use a healthy Carrier other
+// than avoid. A temporarily full one still counts: waiting for it is shorter
+// than sending the same bytes into the Carrier that just timed out.
+func (s *Session) hasAlternativeLocked(avoid *carrier, restricted bool, now time.Time) bool {
+	for _, c := range s.paths {
+		if c != avoid && c.active && !now.Before(c.penaltyUntil) && c.timeoutStreak == 0 &&
+			(!restricted || s.schedulerPathEligibleLocked(c)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 	// Independent of per-Carrier budgets: never allow the sum of all
 	// configured Weighted flights to grow beyond a bounded Session envelope.
@@ -1368,8 +1383,12 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 			break
 		}
 	}
+	avoid := s.avoidPath
+	if avoid != nil && !s.hasAlternativeLocked(avoid, restricted, now) {
+		avoid = nil
+	}
 	for _, c := range s.paths {
-		if !c.active {
+		if !c.active || c == avoid {
 			continue
 		}
 		activeCount++
@@ -1457,12 +1476,14 @@ const (
 	maxRetransmitTimeout = 20 * time.Second
 )
 
-// retransmitTimeout doubles after every repeated attempt. Without backoff, a
+// retransmitTimeout doubles from the third attempt on. The second attempt runs
+// on another Carrier when there is one, so it must not inherit the penalty of
+// the Carrier that just failed. Without any backoff, a
 // path whose real delay exceeds the first timeout is refilled with duplicates
 // of data it is still delivering.
 func retransmitTimeout(rtt time.Duration, attempts int) time.Duration {
 	rto := max(500*time.Millisecond, 4*rtt)
-	return min(maxRetransmitTimeout, rto<<min(max(attempts-1, 0), 5))
+	return min(maxRetransmitTimeout, rto<<min(max(attempts-2, 0), 5))
 }
 
 func (s *Session) sweepLocked(now time.Time) {
@@ -1517,6 +1538,7 @@ func (s *Session) sweepLocked(now time.Time) {
 						s.schedulerFailureLocked(c, "delivery_timeout", now)
 					}
 				}
+				p.timedOut = c
 				p.path = nil
 				p.generation++
 				p.sentAt = time.Time{}

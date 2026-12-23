@@ -76,7 +76,7 @@ func TestPerStreamWindowDoesNotRateLimitBelowSessionPressure(t *testing.T) {
 			t.Fatalf("per-Stream allowance became a rate gate: target=%d remaining=%d", st.windowTarget, st.rxLimit-st.rxRead)
 		}
 	}
-	if s.receivePressurePercentLocked() != 0 || s.sessionRefillTargetLocked() != SessionCreditLimit {
+	if s.receivePressurePercentLocked() != 0 || s.sessionRefillTargetLocked() != SessionReceiveWindow {
 		t.Fatalf("low-pressure Session unexpectedly throttled: pressure=%d refill=%d", s.receivePressurePercentLocked(), s.sessionRefillTargetLocked())
 	}
 	if s.receiveCredit > SessionCreditLimit || s.receiveGrowth > GrowthCreditLimit {

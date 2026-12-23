@@ -63,7 +63,7 @@ func TestStalledStreamResetKeepsLateACKValid(t *testing.T) {
 }
 
 func TestRetransmitTimeoutBacksOffAndIsBounded(t *testing.T) {
-	want := []time.Duration{500, 500, 1000, 2000, 4000, 8000, 16000, 16000}
+	want := []time.Duration{500, 500, 500, 1000, 2000, 4000, 8000, 16000, 16000}
 	for attempts, ms := range want {
 		if got := retransmitTimeout(20*time.Millisecond, attempts); got != ms*time.Millisecond {
 			t.Fatalf("attempts=%d timeout=%v want=%v", attempts, got, ms*time.Millisecond)

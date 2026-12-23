@@ -127,7 +127,9 @@ func TestRev4GrowthFullStillPermitsAllRemainingBootstrap(t *testing.T) {
 	if err := st.releaseSendCreditLocked(StreamWindow); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.receiveSessionCreditLocked(frame{kind: kindSessionWindow, offset: StreamWindow, id: SessionCreditLimit + StreamWindow}); err != nil {
+	// The sender keeps unconsumed DATA page-safe, below the peer's 128 MiB.
+	consumed := uint64(SessionCreditLimit - pageSafeWindow(len(s.streams)) + StreamWindow)
+	if err := s.receiveSessionCreditLocked(frame{kind: kindSessionWindow, offset: consumed, id: consumed + SessionCreditLimit}); err != nil {
 		t.Fatal(err)
 	}
 	st.SetWriteDeadline(time.Now().Add(time.Second))
@@ -204,6 +206,7 @@ func TestRev2ReceivedOffsetsAreChargedOnce(t *testing.T) {
 
 func TestRC7ReceiveValidationUsesGlobalSessionLimitAndNoPartialDebit(t *testing.T) {
 	s, _ := rev2Fixture()
+	s.credit.rxLimit = SessionCreditLimit // exercise the hard accounting bound itself
 	bulk := saturateGrowthReceive(t, s)
 	nextID := uint64(2*len(bulk) + 1)
 

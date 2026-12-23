@@ -7,6 +7,7 @@ import "time"
 type connectionCredit struct {
 	txCommitted, peerConsumed, peerLimit uint64
 	rxCommitted, rxConsumed, rxLimit     uint64
+	sendLimit                            uint64 // peerLimit bounded by what the peer can physically store; 0 = no grant yet
 	txUsed, txGrowth                     int
 	windowAt                             time.Time
 	windowConsumed                       uint64
@@ -39,6 +40,16 @@ const (
 	sessionRefillStartPressure = 70
 	sessionRefillStopPressure  = 95
 )
+
+// pageSafeWindow is the Session window whose DATA always fits the MaxBuffered
+// page budget. A 32 KiB page is charged receivePageCost, and every Stream may
+// additionally straddle two partial pages. Advertising the full 128 MiB would
+// let a compliant peer overrun the page budget as soon as one Carrier stalls,
+// and the receiver would then reset a healthy Stream.
+func pageSafeWindow(streams int) int {
+	pages := MaxBuffered/receivePageCost - 2*streams
+	return min(SessionReceiveWindow, max(minSessionReceiveWindow, pages*MaxPayload))
+}
 
 // bootstrapReserveEligibleLocked defines the exact state that consumes one
 // pending bootstrap reserve slot. The state is maintained incrementally so the
@@ -84,7 +95,7 @@ func (s *Session) growthPendingRoomLocked(exclude *Stream) (int, int) {
 }
 
 func (s *Session) initCreditLocked() {
-	s.credit.rxLimit = SessionCreditLimit
+	s.credit.rxLimit = SessionReceiveWindow
 	if s.seen == nil {
 		s.seen = make(map[uint64]bool)
 	}
@@ -94,16 +105,17 @@ func (s *Session) initCreditLocked() {
 
 func (s *Session) sessionRefillTargetLocked() int {
 	pressure := s.receivePressurePercentLocked()
+	window := pageSafeWindow(len(s.streams))
 	switch {
 	case pressure <= sessionRefillStartPressure:
-		return SessionCreditLimit
+		return window
 	case pressure >= sessionRefillStopPressure:
 		return 0
 	default:
-		// Linear governor: 128 MiB target headroom at 70% pressure, tapering
+		// Linear governor: full page-safe headroom at 70% pressure, tapering
 		// continuously to zero additional refill at 95%. Already advertised
 		// absolute credit is never revoked.
-		return SessionCreditLimit * (sessionRefillStopPressure - pressure) /
+		return window * (sessionRefillStopPressure - pressure) /
 			(sessionRefillStopPressure - sessionRefillStartPressure)
 	}
 }
@@ -129,6 +141,17 @@ func (s *Session) advertiseSessionCreditLocked(now time.Time, force bool) {
 	fc.windowAt, fc.windowConsumed = now, fc.rxConsumed
 }
 
+func (fc *connectionCredit) sendRoom() uint64 {
+	limit := fc.peerLimit
+	if fc.sendLimit != 0 {
+		limit = min(limit, fc.sendLimit)
+	}
+	if limit <= fc.txCommitted {
+		return 0
+	}
+	return limit - fc.txCommitted
+}
+
 func (s *Session) receiveSessionCreditLocked(f frame) error {
 	fc := &s.credit
 	if f.stream != 0 || len(f.data) != 0 || f.id < f.offset || f.id-f.offset > SessionCreditLimit || f.offset > fc.txCommitted {
@@ -137,15 +160,12 @@ func (s *Session) receiveSessionCreditLocked(f frame) error {
 	oldConsumed, oldMaximum := fc.peerConsumed, fc.peerLimit
 	switch {
 	case f.offset >= oldConsumed && f.id >= oldMaximum:
-		oldRoom := uint64(0)
-		if oldMaximum > fc.txCommitted {
-			oldRoom = oldMaximum - fc.txCommitted
-		}
+		oldRoom := fc.sendRoom()
 		fc.peerConsumed, fc.peerLimit = f.offset, f.id
-		newRoom := uint64(0)
-		if fc.peerLimit > fc.txCommitted {
-			newRoom = fc.peerLimit - fc.txCommitted
-		}
+		// Older peers advertise more than their page budget can hold. Honour
+		// their WINDOW as an upper bound, but keep unconsumed DATA page-safe.
+		fc.sendLimit = max(fc.sendLimit, min(f.id, f.offset+uint64(pageSafeWindow(len(s.streams)))))
+		newRoom := fc.sendRoom()
 		if newRoom > oldRoom {
 			s.signalSessionCreditLocked(int(newRoom - oldRoom))
 		}
@@ -262,13 +282,13 @@ func (st *Stream) writePeerAllowanceLocked() (int, int) {
 		return 0, waitStreamWindow
 	}
 	fc := &s.credit
-	if fc.peerLimit <= fc.txCommitted {
+	if fc.sendRoom() == 0 {
 		return 0, waitSessionWindow
 	}
 	// Protocol Stream/Session WINDOWs remain the sole credit authority.
 	n := min(st.writeRemaining, s.maxDataPayloadLocked(),
 		int(min(uint64(MaxStreamWindow), st.peerLimit-st.txNext)),
-		int(min(uint64(MaxPayload), fc.peerLimit-fc.txCommitted)))
+		int(min(uint64(MaxPayload), fc.sendRoom())))
 	return n, waitNone
 }
 

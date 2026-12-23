@@ -46,10 +46,10 @@ func TestRC7SessionRefillGovernor(t *testing.T) {
 		pressure int
 		want     int
 	}{
-		{0, SessionCreditLimit},
-		{70, SessionCreditLimit},
-		{80, SessionCreditLimit * 15 / 25},
-		{90, SessionCreditLimit * 5 / 25},
+		{0, SessionReceiveWindow},
+		{70, SessionReceiveWindow},
+		{80, SessionReceiveWindow * 15 / 25},
+		{90, SessionReceiveWindow * 5 / 25},
 		{95, 0},
 		{100, 0},
 	}

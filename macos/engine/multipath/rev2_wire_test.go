@@ -85,14 +85,14 @@ func TestRev2InitialSessionCreditIsExplicitAndRegenerated(t *testing.T) {
 	s.paths[1] = c
 	s.advertiseSessionCreditLocked(time.Now(), true)
 	f := <-c.control
-	if f.kind != kindSessionWindow || f.id != SessionCreditLimit || f.offset != 0 {
+	if f.kind != kindSessionWindow || f.id != SessionReceiveWindow || f.offset != 0 {
 		t.Fatal("initial session grant")
 	}
 	// Drop this frame. Periodic regeneration must not require an incoming DATA
 	// or blocked notification from the peer to repair the lost credit message.
 	s.credit.windowAt = time.Now().Add(-2 * time.Second)
 	s.advertiseSessionCreditLocked(time.Now(), false)
-	if f = <-c.control; f.kind != kindSessionWindow || f.id != SessionCreditLimit {
+	if f = <-c.control; f.kind != kindSessionWindow || f.id != SessionReceiveWindow {
 		t.Fatal("lost session grant stalled")
 	}
 	// Do not leave a fake carrier for Session.Close to dereference.
@@ -158,6 +158,8 @@ func TestRev2ClosingKeepsSlotAndConsumptionProbeRecoversTerminal(t *testing.T) {
 func TestRev2BothDirectionsResetAtOnce(t *testing.T) {
 	a, ca := rev2Fixture()
 	b, cb := rev2Fixture()
+	// Both ends exchange real WINDOWs here, so start from what they advertise.
+	a.credit.peerLimit, b.credit.peerLimit = SessionReceiveWindow, SessionReceiveWindow
 	sa, sb := rev2Stream(a, 1), rev2Stream(b, 1)
 	sa.commitSendCreditLocked(128 << 10)
 	sb.commitSendCreditLocked(64 << 10)

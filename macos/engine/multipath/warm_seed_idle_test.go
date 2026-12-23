@@ -48,6 +48,7 @@ func TestIdleDoesNotShrinkOptimisticEntitlement(t *testing.T) {
 func TestConcurrentDemandStillBoundedBySessionLedger(t *testing.T) {
 	s := schedulerFixture()
 	s.ctx = context.Background()
+	s.credit.rxLimit = SessionCreditLimit // exercise the hard accounting bound itself
 	now := time.Now()
 	streams := make([]*Stream, 8)
 	for i := range streams {

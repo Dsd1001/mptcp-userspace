@@ -3,12 +3,16 @@ package multipath
 import "time"
 
 const (
-	MaxStreamWindow      = 16 << 20
-	SessionCreditLimit   = 128 << 20
-	BootstrapCreditLimit = MaxStreams * StreamWindow
-	GrowthCreditLimit    = SessionCreditLimit - BootstrapCreditLimit
-	SmallStreamWindow    = 128 << 10
-	StandbyStreamWindow  = 192 << 10
+	MaxStreamWindow    = 16 << 20
+	SessionCreditLimit = 128 << 20
+	// SessionReceiveWindow is what this receiver really advertises. It keeps
+	// 32 KiB payloads, charged as 40 KiB pages, inside MaxBuffered.
+	SessionReceiveWindow    = 96 << 20
+	minSessionReceiveWindow = BootstrapCreditLimit // every admitted Stream keeps its bootstrap
+	BootstrapCreditLimit    = MaxStreams * StreamWindow
+	GrowthCreditLimit       = SessionCreditLimit - BootstrapCreditLimit
+	SmallStreamWindow       = 128 << 10
+	StandbyStreamWindow     = 192 << 10
 	// OpenBootstrapWindow is the explicit receive entitlement sent alongside a
 	// new client STREAM_OPEN. StreamWindow remains the 32 KiB Session bootstrap
 	// accounting baseline; bytes above it are charged to shared growth credit.
@@ -762,7 +766,9 @@ func (s *Session) dispatchLocked(now time.Time) {
 			priority = c != nil
 		}
 		if c == nil {
+			s.avoidPath = p.timedOut
 			c = s.pathLocked(now)
+			s.avoidPath = nil
 		}
 		if c == nil {
 			return false
