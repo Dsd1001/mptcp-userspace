@@ -14,6 +14,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func testTunnelConfig() tunnelConfig {
@@ -22,7 +23,7 @@ func testTunnelConfig() tunnelConfig {
 	c.Tunnel.TransportKey, c.Tunnel.Revision = strings.Repeat("11", 32), "t1"
 	c.Tunnel.Relays = []Relay{{Host: "192.0.2.1", Port: 8849}}
 	c.Landings.Revision = "l2"
-	c.Landings.Entries = []landingEntry{{Route: "a", Name: "A", ListenPort: 1081}, {Route: "b", ListenPort: 1082, UDP: true}}
+	c.Landings.Entries = []landingEntry{{Route: "a", Name: "A", ListenPort: 1081}, {Route: "b", ListenPort: 1082}}
 	return c
 }
 
@@ -36,16 +37,29 @@ func TestParseTunnelRejectsOtherDocuments(t *testing.T) {
 
 func TestEngineInputLeavesOutDisabledLandings(t *testing.T) {
 	c := testTunnelConfig()
-	raw, err := c.engineInput([]string{"a", "gone"})
+	raw, err := c.engineInput([]landingEntry{{Route: "local-1", ListenPort: 1090, Address: "192.0.2.9:22"}, {Route: "local-2", ListenPort: 1091, Address: "192.0.2.9:23"}}, []string{"a", "gone", "local-2"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	got, err := parseTunnel(raw)
-	if err != nil || len(got.Landings.Entries) != 1 || got.Landings.Entries[0].Route != "b" || !got.Landings.Entries[0].UDP {
+	if err != nil || len(got.Landings.Entries) != 1 || got.Landings.Entries[0].Route != "b" {
 		t.Fatalf("%+v %v", got.Landings, err)
+	}
+	var sent tunnelConfig
+	if json.Unmarshal(raw, &sent) != nil || len(sent.Local) != 1 || sent.Local[0].Address != "192.0.2.9:22" || got.Local != nil {
+		t.Fatalf("local landings: %+v", sent.Local)
 	}
 	if len(c.Landings.Entries) != 2 {
 		t.Fatal("the saved configuration was changed")
+	}
+}
+
+func TestMeasuredRates(t *testing.T) {
+	last := EngineEvent{Kind: "listening", Received: 1000, PathStats: []PathMetric{{ID: 1, Received: 1000}, {ID: 2, Received: 900}}}
+	next := EngineEvent{Kind: "stats", Received: 5000, PathStats: []PathMetric{{ID: 1, Received: 5000}, {ID: 2, Received: 10}, {ID: 3, Received: 7}}}
+	next.measure(last, 2*time.Second)
+	if next.DownRate != 2000 || next.PathStats[0].DownRate != 2000 || next.PathStats[1].DownRate != 0 || next.PathStats[2].DownRate != 0 {
+		t.Fatalf("%+v", next)
 	}
 }
 

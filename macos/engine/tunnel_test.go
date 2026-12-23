@@ -30,7 +30,7 @@ func validTunnel(t *testing.T) TunnelConfig {
 	}
 	return TunnelConfig{SchemaVersion: tunnelSchema, Kind: tunnelKind,
 		Tunnel:   Tunnel{TransportKey: key, SchedulerMode: "auto", Relays: []Relay{{Host: "192.0.2.1", Port: 8849}, {Host: "192.0.2.2", Port: 8849}}},
-		Landings: Landings{Entries: []Entry{{Route: "hkbn", ListenPort: 11001}, {Route: "hkt", ListenPort: 11002, UDP: true}}}}
+		Landings: Landings{Entries: []Entry{{Route: "hkbn", ListenPort: 11001}, {Route: "hkt", ListenPort: 11002}}}}
 }
 
 func TestTunnelConfigValidation(t *testing.T) {
@@ -64,6 +64,42 @@ func TestTunnelConfigValidation(t *testing.T) {
 		if _, err := readTunnel(raw); err == nil {
 			t.Errorf("%s accepted", name)
 		}
+	}
+}
+
+func TestLocalLandings(t *testing.T) {
+	c := validTunnel(t)
+	c.Local = []Entry{{Route: "local-1", Name: "NAS", ListenPort: 11003, Address: "nas.example.com:8443"}, {Route: "local-2", ListenPort: 11001, Address: "192.0.2.9:22"}}
+	raw, _ := json.Marshal(c)
+	c, err := readTunnel(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, blocked := c.entries()
+	if len(open) != 3 || open[2].target() != "nas.example.com:8443" || open[0].target() != "hkbn" || len(blocked) != 1 || blocked[0].Route != "local-2" {
+		t.Fatalf("open %+v blocked %+v", open, blocked)
+	}
+	if got, err := c.selectEntries([]string{"hkt", "local-1"}); err != nil || len(got.Landings.Entries) != 1 || len(got.Local) != 1 {
+		t.Fatalf("select: %+v %v", got, err)
+	}
+	for name, mutate := range map[string]func(*TunnelConfig){
+		"no address":     func(c *TunnelConfig) { c.Local[0].Address = "" },
+		"bad address":    func(c *TunnelConfig) { c.Local[0].Address = "nas:80" },
+		"bad port":       func(c *TunnelConfig) { c.Local[0].Address = "192.0.2.9:0" },
+		"route repeated": func(c *TunnelConfig) { c.Local[0].Route = "hkbn" },
+		"port repeated":  func(c *TunnelConfig) { c.Local[1].ListenPort = 11003 },
+		"remote address": func(c *TunnelConfig) { c.Landings.Entries[0].Address = "192.0.2.9:22" },
+	} {
+		b := c
+		b.Landings.Entries, b.Local = append([]Entry(nil), c.Landings.Entries...), append([]Entry(nil), c.Local...)
+		mutate(&b)
+		if b.validate() == nil {
+			t.Errorf("%s accepted", name)
+		}
+	}
+	in, err := readManagedInput([]byte(`{"tunnel_url":"https://a.example.com/v1/tunnel/x","landing_url":"https://a.example.com/v1/landing/x","local":[{"listen_port":1090,"address":"192.0.2.9:22"}]}`))
+	if err != nil || in.Local[0].Route != "local-1090" {
+		t.Fatalf("%+v %v", in, err)
 	}
 }
 
@@ -104,7 +140,6 @@ func TestTunnelSurvivesLandingRestart(t *testing.T) {
 		routes = append(routes, multipath.Route{Name: name, TCP: l.Addr().String()})
 	}
 	c := validTunnel(t)
-	c.Landings.Entries[1].UDP = false
 	c.Landings.Entries[0].ListenPort, c.Landings.Entries[1].ListenPort = freePort(t), freePort(t)
 	landing := freePort(t)
 	c.Tunnel.Relays = []Relay{{Host: "127.0.0.1", Port: landing}}
@@ -128,8 +163,8 @@ func TestTunnelSurvivesLandingRestart(t *testing.T) {
 		for i, name := range []string{"hkbn", "hkt"} {
 			var got string
 			var err error
-			for range 50 { // the local port opens a moment after start
-				if got, err = tunnelRequest(c.Landings.Entries[i].ListenPort); err == nil {
+			for range 50 { // a change takes a moment, and cuts what is open
+				if got, err = tunnelRequest(c.Landings.Entries[i].ListenPort); err == nil && got == name+":hi" {
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
@@ -175,6 +210,28 @@ func TestTunnelSurvivesLandingRestart(t *testing.T) {
 	echo("ping")
 	if _, err := tunnelRequest(oldPort); err == nil {
 		t.Fatal("the old port is still open")
+	}
+	// A local landing reaches its own address through the same exit, until a
+	// remote landing takes the port.
+	c.Local = []Entry{{Route: "local-1", ListenPort: freePort(t), Address: routes[1].TCP}}
+	updates <- c
+	check()
+	var got string
+	for range 50 {
+		if got, err = tunnelRequest(c.Local[0].ListenPort); err == nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err != nil || got != "hkt:hi" {
+		t.Fatalf("local landing: %q %v", got, err)
+	}
+	c.Landings.Entries = []Entry{{Route: "hkbn", ListenPort: c.Local[0].ListenPort}, c.Landings.Entries[1]}
+	updates <- c
+	check()
+	echoClosed := make([]byte, 1)
+	if _, err := kept.Read(echoClosed); err == nil {
+		t.Fatal("the entry kept its connection after its port changed")
 	}
 	// A new tunnel part redials and keeps serving.
 	c.Tunnel.SchedulerMode = "aggregate"

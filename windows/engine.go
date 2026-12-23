@@ -122,7 +122,7 @@ func (a *App) startEngine(recovery bool, attempt int) error {
 		a.mu.Unlock()
 		return errors.New("还没有配置，请先填写同步地址并同步")
 	}
-	input, err := a.saved.Config.engineInput(a.settings.DisabledRoutes)
+	input, err := a.saved.Config.engineInput(a.settings.LocalLandings, a.settings.DisabledRoutes)
 	if err != nil {
 		a.mu.Unlock()
 		return err
@@ -286,7 +286,26 @@ func (a *App) scanEngineStderr(r io.Reader, token uint64) {
 	}
 }
 
+// measure fills in the rates since the previous report. Counters start again
+// with a new Session or line.
+func (e *EngineEvent) measure(last EngineEvent, passed time.Duration) {
+	if e.Kind != "stats" || (last.Kind != "stats" && last.Kind != "listening") || passed < 200*time.Millisecond {
+		return
+	}
+	per := func(now, before float64) float64 { return max(0, now-before) / passed.Seconds() }
+	e.DownRate, e.UpRate = per(float64(e.Received), float64(last.Received)), per(float64(e.Sent), float64(last.Sent))
+	for i := range e.PathStats {
+		p := &e.PathStats[i]
+		for _, old := range last.PathStats {
+			if old.ID == p.ID {
+				p.DownRate, p.UpRate = per(float64(p.Received), float64(old.Received)), per(float64(p.Sent), float64(old.Sent))
+			}
+		}
+	}
+}
+
 func (a *App) handleEngineEvent(event EngineEvent, token uint64) {
+	now := time.Now()
 	a.mu.Lock()
 	if token != a.retryToken {
 		a.mu.Unlock()
@@ -305,7 +324,8 @@ func (a *App) handleEngineEvent(event EngineEvent, token uint64) {
 		a.state.Running, a.state.Busy = true, false
 		a.state.Status = fmt.Sprintf("运行中 · %d/%d 条线路", event.Paths, len(event.PathStats))
 		a.state.Problem = ""
-		a.state.Event = event
+		event.measure(a.state.Event, now.Sub(a.eventAt))
+		a.state.Event, a.eventAt = event, now
 	case "reconnecting":
 		a.state.Running, a.state.Busy = false, true
 		a.state.Status = "隧道重连中"

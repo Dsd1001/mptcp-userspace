@@ -116,13 +116,9 @@ func (t *terminal) routes(routes []Route) ([]Route, error) {
 	for {
 		fmt.Fprintln(t.out, "当前目的地（地址可以是 IP 或域名）：")
 		for _, r := range routes {
-			udp := r.UDP
-			if udp == "" {
-				udp = "无"
-			}
-			fmt.Fprintf(t.out, "  %s  TCP %s  UDP %s\n", r.Name, r.TCP, udp)
+			fmt.Fprintf(t.out, "  %s  TCP %s  UDP %s\n", r.Name, r.TCP, r.udp())
 		}
-		text, err := t.line("新增或修改：名称 TCP地址 [UDP地址]；删除：-名称；回车完成", "")
+		text, err := t.line("新增或修改：名称 地址 [UDP地址不同时再填]；删除：-名称；回车完成", "")
 		if err != nil || text == "" {
 			return routes, err
 		}
@@ -130,7 +126,7 @@ func (t *terminal) routes(routes []Route) ([]Route, error) {
 		name := strings.TrimPrefix(fields[0], "-")
 		remove := name != fields[0]
 		if remove != (len(fields) == 1) || len(fields) > 3 {
-			fmt.Fprintln(t.out, "格式不对，例如：hkt hkt.example.com:8443 hkt.example.com:8443")
+			fmt.Fprintln(t.out, "格式不对，例如：hkt hkt.example.com:8443")
 			continue
 		}
 		kept := routes[:0]
@@ -345,9 +341,7 @@ func doctor(ctx context.Context, m *manager, c Config, out io.Writer) error {
 		}
 		backend.Close()
 		fmt.Fprintf(out, "目的地 %s（%s）可连接，用时 %.1f 毫秒。\n", r.label(), r.TCP, time.Since(started).Seconds()*1000)
-		if r.UDP != "" {
-			fmt.Fprintf(out, "目的地 %s 的 UDP（%s）需要实际请求才能验证。\n", r.label(), r.UDP)
-		}
+		fmt.Fprintf(out, "目的地 %s 的 UDP（%s）需要实际请求才能验证。\n", r.label(), r.udp())
 	}
 	if m.active() {
 		fmt.Fprintln(out, "服务正在运行；为避免端口冲突，未再次绑定监听端口。")

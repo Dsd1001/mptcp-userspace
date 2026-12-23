@@ -263,7 +263,7 @@ func (s *Session) openProductService(parent context.Context, kind byte, route st
 	if !s.productMux {
 		return nil, ErrUOTUnsupported
 	}
-	if len(route) > MaxRouteName {
+	if len(route) > MaxCustomTarget {
 		return nil, ErrRouteUnknown
 	}
 	ctx, cancel := context.WithTimeout(parent, productServiceResponseTimeout)
@@ -300,8 +300,8 @@ func productServiceReply(st *Stream, kind, status byte) error {
 	return writeAll(st, []byte{'M', 'P', 'A', '1', kind, status})
 }
 
-// openProductBackend serves one Stream. The client names a route; only the
-// Landing knows, and can choose, the address behind that name.
+// openProductBackend serves one Stream. The client names a route, whose address
+// only the Landing knows, or gives a destination of its own.
 func (srv *Server) openProductBackend(st *Stream) {
 	defer st.Close()
 	if !st.s.accept(st) {
@@ -309,7 +309,7 @@ func (srv *Server) openProductBackend(st *Stream) {
 	}
 	st.SetDeadline(time.Now().Add(productServiceSelectTimeout))
 	var request [6]byte
-	if _, err := io.ReadFull(st, request[:]); err != nil || string(request[:4]) != "MPS2" || request[5] > MaxRouteName {
+	if _, err := io.ReadFull(st, request[:]); err != nil || string(request[:4]) != "MPS2" {
 		return
 	}
 	name := make([]byte, request[5])

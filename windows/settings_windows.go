@@ -30,19 +30,20 @@ var (
 )
 
 type diskSettings struct {
-	ProvisioningCipher      string   `json:"provisioning_cipher,omitempty"`
-	TunnelCipher            string   `json:"tunnel_cipher,omitempty"`
-	DisabledRoutes          []string `json:"disabled_routes,omitempty"`
-	BackgroundResident      bool     `json:"background_resident"`
-	DesiredRunning          bool     `json:"desired_running"`
-	AutomaticUpdates        bool     `json:"automatic_updates"`
-	RemoteEnabled           bool     `json:"remote_enabled"`
-	RemoteServer            string   `json:"remote_server,omitempty"`
-	RemoteCredentialCipher  string   `json:"remote_credential_cipher,omitempty"`
-	RemoteRevision          uint64   `json:"remote_revision,omitempty"`
-	RemoteRestartGeneration uint64   `json:"remote_restart_generation,omitempty"`
-	RemoteSyncGeneration    uint64   `json:"remote_sync_generation,omitempty"`
-	RemoteUpdateGeneration  uint64   `json:"remote_update_generation,omitempty"`
+	ProvisioningCipher      string         `json:"provisioning_cipher,omitempty"`
+	TunnelCipher            string         `json:"tunnel_cipher,omitempty"`
+	DisabledRoutes          []string       `json:"disabled_routes,omitempty"`
+	LocalLandings           []landingEntry `json:"local_landings,omitempty"`
+	BackgroundResident      bool           `json:"background_resident"`
+	DesiredRunning          bool           `json:"desired_running"`
+	AutomaticUpdates        bool           `json:"automatic_updates"`
+	RemoteEnabled           bool           `json:"remote_enabled"`
+	RemoteServer            string         `json:"remote_server,omitempty"`
+	RemoteCredentialCipher  string         `json:"remote_credential_cipher,omitempty"`
+	RemoteRevision          uint64         `json:"remote_revision,omitempty"`
+	RemoteRestartGeneration uint64         `json:"remote_restart_generation,omitempty"`
+	RemoteSyncGeneration    uint64         `json:"remote_sync_generation,omitempty"`
+	RemoteUpdateGeneration  uint64         `json:"remote_update_generation,omitempty"`
 }
 
 func defaultSettings() diskSettings {

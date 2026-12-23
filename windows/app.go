@@ -25,6 +25,7 @@ type App struct {
 	enginePID       int
 	retryToken      uint64
 	recoveryAttempt int
+	eventAt         time.Time
 
 	remoteCancel   context.CancelFunc
 	updateManifest *windowsUpdateManifest

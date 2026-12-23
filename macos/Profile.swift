@@ -196,9 +196,13 @@ struct TunnelConfig: Codable, Equatable {
         var route: String
         var name: String?
         var listen_port: Int
-        var udp: Bool?
+        var address: String? = nil // only a landing added on this Mac has one
         var id: String { route }
-        var label: String { (name ?? "").isEmpty ? route : name! }
+        var target: (host: String, port: String)? {
+            guard let address, let colon = address.lastIndex(of: ":") else { return nil }
+            return (address[..<colon].trimmingCharacters(in: CharacterSet(charactersIn: "[]")), String(address[address.index(after: colon)...]))
+        }
+        var label: String { (name ?? "").isEmpty ? address ?? route : name! }
     }
     struct Landings: Codable, Equatable {
         var revision: String?
@@ -210,6 +214,7 @@ struct TunnelConfig: Codable, Equatable {
     var name: String?
     var tunnel: Tunnel
     var landings: Landings
+    var local: [Entry]? = nil // only in what the engine receives
 
     static func parse(_ data: Data) throws -> TunnelConfig {
         struct Header: Decodable { var schema_version: Int?; var kind: String? }
@@ -219,7 +224,11 @@ struct TunnelConfig: Codable, Equatable {
         guard header.schema_version == 4, header.kind == "tunnel" else {
             throw ProfileError("这不是隧道配置文件")
         }
-        do { return try JSONDecoder().decode(TunnelConfig.self, from: data) }
+        do {
+            var config = try JSONDecoder().decode(TunnelConfig.self, from: data)
+            config.local = nil
+            return config
+        }
         catch { throw ProfileError("隧道配置内容不完整") }
     }
 
@@ -227,9 +236,10 @@ struct TunnelConfig: Codable, Equatable {
 
     // Leaves out the landings this Mac has switched off. One line, because the
     // engine reads a stream of documents.
-    func engineInput(disabled: Set<String>) throws -> Data {
+    func engineInput(disabled: Set<String>, local: [Entry]) throws -> Data {
         var copy = self
         copy.landings.entries.removeAll { disabled.contains($0.route) }
+        copy.local = local.filter { !disabled.contains($0.route) }
         return try JSONEncoder().encode(copy) + Data([10])
     }
 }

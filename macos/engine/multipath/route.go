@@ -5,12 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 )
 
 // MaxRouteName bounds the route name carried at the start of a tunnel Stream.
 const MaxRouteName = 32
+
+// MaxCustomTarget bounds a destination a client gives in place of a route name.
+const MaxCustomTarget = 255
+
+// maxCustomTargets bounds the destinations remembered for their DNS answer.
+const maxCustomTargets = 256
 
 const (
 	productStatusNoUOT       byte = 1
@@ -24,7 +32,8 @@ var (
 )
 
 // Route is one destination behind a tunnel Landing. TCP and UDP are "IP:port"
-// or "domain:port", resolved by the Landing; a client selects a route by Name and can never supply an address.
+// or "domain:port", resolved by the Landing. A client selects a route by Name, or gives a
+// destination of its own, which then serves both TCP and UDP.
 type Route struct {
 	Name string
 	TCP  string
@@ -52,6 +61,58 @@ type serverRoute struct {
 	*routeCounters
 	config   Route
 	tcp, udp *target
+}
+
+// customTargets serves the destinations given by clients. They share one set of
+// counters, because their number is not bounded by any configuration.
+type customTargets struct {
+	counters routeCounters
+	mu       sync.Mutex
+	known    map[string]*serverRoute
+}
+
+// ValidCustomTarget accepts what OpenRoute may use in place of a route name.
+func ValidCustomTarget(address string) error {
+	if len(address) > MaxCustomTarget {
+		return errors.New("the destination is too long")
+	}
+	return ValidDestination(address)
+}
+
+func (c *customTargets) route(ctx context.Context, address string) *serverRoute {
+	if ValidCustomTarget(address) != nil {
+		return nil
+	}
+	c.mu.Lock()
+	r := c.known[address]
+	if r == nil {
+		t, err := newTarget(address)
+		if err != nil {
+			c.mu.Unlock()
+			return nil
+		}
+		if c.known == nil || len(c.known) >= maxCustomTargets {
+			c.known = map[string]*serverRoute{}
+		}
+		r = &serverRoute{routeCounters: &c.counters, config: Route{TCP: address, UDP: address}, tcp: t, udp: t}
+		c.known[address] = r
+		c.mu.Unlock()
+		return r
+	}
+	c.mu.Unlock()
+	// Follow DNS changes while the destination is in use; the last answer
+	// serves this connection.
+	go r.tcp.refresh(ctx, targetRefreshEvery)
+	return r
+}
+
+// CustomSnapshot counts everything sent to destinations given by clients.
+func (srv *Server) CustomSnapshot() RouteStats {
+	return srv.custom.counters.snapshot("")
+}
+
+func (c *routeCounters) snapshot(name string) RouteStats {
+	return RouteStats{Name: name, Active: c.active.Load(), UDPActive: c.udpActive.Load(), Opened: c.opened.Load(), Failed: c.failed.Load(), Uploaded: c.up.Load(), Downloaded: c.down.Load()}
 }
 
 func ValidRouteName(name string) bool {
@@ -159,6 +220,9 @@ func (srv *Server) refreshTargets() {
 
 func (srv *Server) route(name string) *serverRoute {
 	if srv.tunnel {
+		if strings.Contains(name, ":") { // never part of a route name
+			return srv.custom.route(srv.ctx, name)
+		}
 		return (*srv.routes.Load())[name]
 	}
 	if name != "" {
@@ -171,7 +235,7 @@ func (srv *Server) RouteSnapshots() []RouteStats {
 	out := []RouteStats{}
 	if p := srv.routes.Load(); p != nil {
 		for name, r := range *p {
-			s := RouteStats{Name: name, Active: r.active.Load(), UDPActive: r.udpActive.Load(), Opened: r.opened.Load(), Failed: r.failed.Load(), Uploaded: r.up.Load(), Downloaded: r.down.Load()}
+			s := r.snapshot(name)
 			if r.tcp != nil {
 				if a := r.tcp.known(); len(a) > 0 {
 					s.Address = a[0]
@@ -189,7 +253,7 @@ func DialTunnel(ctx context.Context, addresses []string, token string, mode Sche
 	return dialClientPolicy(ctx, addresses, token, mode, capacities, true)
 }
 
-// OpenRoute opens a TCP Stream to the named route. It does not wait for the
+// OpenRoute opens a TCP Stream to the named route, or to a custom target. It does not wait for the
 // Landing to reach the destination; a failure surfaces on the first Read.
 func (s *Session) OpenRoute(ctx context.Context, route string) (*Stream, error) {
 	return s.openProductService(ctx, productServiceTCP, route)

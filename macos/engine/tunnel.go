@@ -85,6 +85,7 @@ type tunnel struct {
 	mu      sync.Mutex
 	config  TunnelConfig
 	entries []*tunnelEntry
+	blocked []Entry // local landings whose port a remote one uses
 	session *multipath.Session
 	changed chan struct{} // closed when the Session changes
 	redial  context.CancelFunc
@@ -141,6 +142,11 @@ func (t *tunnel) statuses() []EntryStatus {
 	for _, e := range t.list() {
 		out = append(out, e.status())
 	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, e := range t.blocked {
+		out = append(out, EntryStatus{Route: e.Route, Name: e.label(), ListenPort: e.ListenPort, LastError: "端口冲突"})
+	}
 	return out
 }
 
@@ -150,13 +156,13 @@ func runTunnel(parent context.Context, c TunnelConfig, updates <-chan TunnelConf
 	}
 	ctx, cancel := context.WithCancel(parent)
 	t := &tunnel{config: c, changed: make(chan struct{})}
-	t.setEntries(ctx, c.Landings.Entries)
+	t.setEntries(ctx, c)
 	stopped := make(chan struct{})
 	go func() { defer close(stopped); t.maintain(ctx) }()
 	defer func() {
 		cancel()
 		<-stopped
-		t.setEntries(ctx, nil)
+		t.setEntries(ctx, TunnelConfig{})
 	}()
 	for {
 		select {
@@ -174,7 +180,7 @@ func (t *tunnel) apply(ctx context.Context, c TunnelConfig) {
 	t.config = c
 	redial := t.redial
 	t.mu.Unlock()
-	t.setEntries(ctx, c.Landings.Entries)
+	t.setEntries(ctx, c)
 	message := "落地已更新，隧道未中断"
 	if !same {
 		message = "隧道信息已更新，正在重新连接"
@@ -186,13 +192,14 @@ func (t *tunnel) apply(ctx context.Context, c TunnelConfig) {
 }
 
 // setEntries opens, closes and keeps local ports so that they match want. An
-// entry whose route and port are unchanged keeps its connections and counters.
-func (t *tunnel) setEntries(ctx context.Context, want []Entry) {
+// entry whose target and port are unchanged keeps its connections and counters.
+func (t *tunnel) setEntries(ctx context.Context, c TunnelConfig) {
+	want, blocked := c.entries()
 	old := t.list()
 	next := make([]*tunnelEntry, len(want))
 	for i, w := range want {
 		for _, e := range old {
-			if e.Route == w.Route && e.ListenPort == w.ListenPort && e.UDP == w.UDP {
+			if e.Route == w.Route && e.Address == w.Address && e.ListenPort == w.ListenPort {
 				e.rename(w.label())
 				next[i] = e
 			}
@@ -213,8 +220,14 @@ func (t *tunnel) setEntries(ctx context.Context, want []Entry) {
 		}
 	}
 	t.mu.Lock()
-	t.entries = next
+	before := t.blocked
+	t.entries, t.blocked = next, blocked
 	t.mu.Unlock()
+	for _, e := range blocked {
+		if !slices.Contains(before, e) {
+			emit(Event{Kind: "warning", Message: fmt.Sprintf("本地落地 %s 的端口 %d 已被远端落地使用，暂不打开", e.label(), e.ListenPort)})
+		}
+	}
 }
 
 // maintain keeps one Session alive until ctx ends.
@@ -277,7 +290,7 @@ func (t *tunnel) hold(ctx context.Context, s *multipath.Session) {
 	started := map[*tunnelEntry]bool{}
 	startUDP := func() {
 		for _, e := range t.list() {
-			if e.UDP && !started[e] && e.ctx.Err() == nil {
+			if !started[e] && e.ctx.Err() == nil {
 				started[e] = true
 				udp.Add(1)
 				go func() { defer udp.Done(); e.serveUDP(ctx, s) }()
@@ -306,7 +319,7 @@ func (t *tunnel) hold(ctx context.Context, s *multipath.Session) {
 func (e *tunnelEntry) serveUDP(ctx context.Context, s *multipath.Session) {
 	warned := false
 	for {
-		u, err := multipath.StartClientUOTRoute(s, e.address(), e.Route)
+		u, err := multipath.StartClientUOTRoute(s, e.address(), e.target())
 		if err == nil {
 			e.mu.Lock()
 			e.udp = u
@@ -444,7 +457,7 @@ func (t *tunnel) forward(e *tunnelEntry, conn net.Conn) {
 		session.NoteLocalConnection(1)
 		defer session.NoteLocalConnection(-1)
 		var stream *multipath.Stream
-		if stream, err = session.OpenRoute(e.ctx, e.Route); err == nil {
+		if stream, err = session.OpenRoute(e.ctx, e.target()); err == nil {
 			e.opened.Add(1)
 			multipath.Bridge(e.ctx, countedLocal{local, e}, stream, connectionIdle)
 			err = stream.RouteError()

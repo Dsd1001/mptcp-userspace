@@ -70,7 +70,7 @@ func TestTunnelFlow(t *testing.T) {
 	var v adminTunnel
 	call(t, srv, "POST", "/admin/api/tunnels", testTunnel(), &v, 201)
 	base := "/admin/api/tunnels/" + v.ID
-	call(t, srv, "POST", base+"/landings", landingInput{Name: "HKT", Address: "hkt.example.com:8443", UDP: true, ListenPort: 11002, Enabled: true}, &v, 201)
+	call(t, srv, "POST", base+"/landings", landingInput{Name: "HKT", Address: "hkt.example.com:8443", ListenPort: 11002, Enabled: true}, &v, 201)
 	call(t, srv, "POST", base+"/landings", landingInput{Name: "off", Address: "203.0.113.9:1", ListenPort: 11003}, &v, 201)
 	if v.TunnelRevision != 1 || v.LandingRevision != 3 || v.ExitSeen != nil {
 		t.Fatalf("revisions: %+v", v)
@@ -106,7 +106,7 @@ func TestTunnelFlow(t *testing.T) {
 
 	// Each part has its own revision; an unchanged save moves neither.
 	route := v.Landings[0].Route
-	in := landingInput{Name: "HKT", Address: "new.example.com:8443", UDP: true, ListenPort: 11002, Enabled: true}
+	in := landingInput{Name: "HKT", Address: "new.example.com:8443", ListenPort: 11002, Enabled: true}
 	call(t, srv, "PUT", base+"/landings/"+route, in, &v, 200)
 	call(t, srv, "PUT", base+"/landings/"+route, in, &v, 200)
 	if v.TunnelRevision != 1 || v.LandingRevision != 4 || v.ExitSeen == nil || v.ExitSeen.Revision == v.ExitRevision {

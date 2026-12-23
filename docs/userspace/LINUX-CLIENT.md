@@ -37,6 +37,14 @@ Configuration is read from stdin. Events are written to stdout as one JSON objec
 
 Add `"entries": ["<route>", ...]` to open only some landings.
 
+Add `"local"` for landings of this device only. The tunnel exit connects to the address, so `127.0.0.1` means the exit itself:
+
+```json
+"local": [{"name": "nas", "listen_port": 1090, "address": "nas.example.com:8443"}]
+```
+
+`name` is optional; IPv6 needs brackets (`[2001:db8::1]:443`). A synced landing with the same port wins, and the local one reports `端口冲突`. `run` takes the same `local` list at the top level of its document.
+
 Remote URLs require HTTPS. Loopback HTTP is accepted for development. Redirects are rejected. Both URLs must belong to the same tunnel. Treat them as passwords and keep the file at mode `0600`.
 
 ## Local configuration

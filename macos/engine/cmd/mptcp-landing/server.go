@@ -120,7 +120,7 @@ func (l *landing) apply(ctx context.Context, key string, routes []Route) error {
 	table := make([]multipath.Route, len(routes))
 	labels := map[string]string{}
 	for i, r := range routes {
-		table[i] = multipath.Route{Name: r.Name, TCP: r.TCP, UDP: r.UDP}
+		table[i] = multipath.Route{Name: r.Name, TCP: r.TCP, UDP: r.udp()}
 		labels[r.Name] = r.Label
 	}
 	if l.srv != nil && key == l.key {
@@ -167,6 +167,7 @@ func (l *landing) writeStatus(path string, started time.Time, p *provisionStatus
 		Updated       string                   `json:"updated"`
 		UptimeSeconds int64                    `json:"uptime_seconds"`
 		Routes        []namedRoute             `json:"routes"`
+		Custom        multipath.RouteStats     `json:"custom"`
 		TCP           []multipath.Stats        `json:"tcp"`
 	}{Version: multipath.Version, SourceID: multipath.SourceID, WireProtocol: multipath.WireProtocol, Provision: p, Updated: time.Now().UTC().Format(time.RFC3339), UptimeSeconds: int64(time.Since(started).Seconds()), Routes: []namedRoute{}}
 	if l.srv != nil {
@@ -174,6 +175,7 @@ func (l *landing) writeStatus(path string, started time.Time, p *provisionStatus
 		for _, r := range l.srv.RouteSnapshots() {
 			status.Routes = append(status.Routes, namedRoute{l.labels[r.Name], r})
 		}
+		status.Custom = l.srv.CustomSnapshot()
 	}
 	b, err := json.MarshalIndent(status, "", "  ")
 	if err != nil {

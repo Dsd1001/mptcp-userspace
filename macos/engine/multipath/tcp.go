@@ -203,6 +203,7 @@ type Server struct {
 	tunnel                               bool
 	routes                               atomic.Pointer[map[string]*serverRoute]
 	routeUpdate                          sync.Mutex
+	custom                               customTargets
 	bulkBackends                         atomic.Int64
 	maxSessions                          int
 	schedulerDefault                     SchedulerMode

@@ -7,12 +7,14 @@ type Relay struct {
 	UploadMbps   *float64 `json:"upload_mbps,omitempty"`
 }
 
-// EntryView is one landing as this device sees it.
+// EntryView is one landing as this device sees it. Address is set only for the
+// landings added here; Conflict says that a remote landing uses the same port.
 type EntryView struct {
 	Route      string `json:"route"`
 	Name       string `json:"name"`
 	ListenPort int    `json:"listen_port"`
-	UDP        bool   `json:"udp"`
+	Address    string `json:"address,omitempty"`
+	Conflict   bool   `json:"conflict,omitempty"`
 	Enabled    bool   `json:"enabled"`
 }
 
@@ -28,7 +30,11 @@ type TunnelView struct {
 	RelayCount        int         `json:"relay_count"`
 	FetchedAt         string      `json:"fetched_at"`
 	Status            string      `json:"status"`
+	SyncFailed        bool        `json:"sync_failed"`
 	Entries           []EntryView `json:"entries"`
+	Local             []EntryView `json:"local"`
+	// LineLimits is the configured download rate of each line in bytes per second.
+	LineLimits []float64 `json:"line_limits"`
 }
 
 // EntryStatus is what the engine reports for one local entry.
@@ -69,6 +75,11 @@ type EngineEvent struct {
 	Retransmits             uint64           `json:"retransmits,omitempty"`
 	Dropped                 uint64           `json:"dropped,omitempty"`
 	WindowWaits             uint64           `json:"window_waits,omitempty"`
+	ReorderBytes            int64            `json:"reorder_bytes,omitempty"`
+	ReorderPeak             int64            `json:"reorder_peak,omitempty"`
+	PendingBytes            int64            `json:"pending_bytes,omitempty"`
+	DownRate                float64          `json:"down_rate"` // bytes per second, measured here
+	UpRate                  float64          `json:"up_rate"`
 	PathStats               []PathMetric     `json:"path_stats,omitempty"`
 	Resources               *ResourceMetric  `json:"resources,omitempty"`
 	Lifecycle               *LifecycleMetric `json:"lifecycle,omitempty"`
@@ -90,6 +101,12 @@ type PathMetric struct {
 	DialAttempts        uint64  `json:"dial_attempts,omitempty"`
 	Errors              uint64  `json:"errors"`
 	LastError           string  `json:"last_error,omitempty"`
+	Sent                uint64  `json:"sent"`
+	Received            uint64  `json:"received"`
+	Connections         uint64  `json:"carrier_connections"`
+	DisconnectedAt      string  `json:"disconnected_at,omitempty"`
+	DownRate            float64 `json:"down_rate"` // bytes per second, measured here
+	UpRate              float64 `json:"up_rate"`
 }
 
 type ResourceMetric struct {

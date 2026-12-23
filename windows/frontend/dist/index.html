@@ -7,137 +7,73 @@
   <link rel="stylesheet" href="app.css" />
 </head>
 <body>
-  <div class="shell">
-    <header class="topbar">
-      <div class="brand">
-        <div class="brand-mark">M</div>
-        <div>
-          <div class="brand-title">MPTCP Desk</div>
-          <div class="brand-subtitle">Windows · 共享隧道</div>
-        </div>
+  <nav class="side">
+    <button class="nav on" data-page="home"><svg viewBox="0 0 24 24"><path d="M3 10.5 12 3l9 7.5V20a1 1 0 0 1-1 1h-5v-6H9v6H4a1 1 0 0 1-1-1z"/></svg>首页</button>
+    <button class="nav" data-page="lines"><svg viewBox="0 0 24 24"><path d="M2 12h4l3-8 5 16 3-8h5"/></svg>线路</button>
+    <button class="nav" data-page="log"><svg viewBox="0 0 24 24"><path d="M5 3h14v18H5zM9 8h6M9 12h6M9 16h4"/></svg>日志</button>
+    <button class="nav" data-page="settings"><svg viewBox="0 0 24 24"><path d="M4 7h10M18 7h2M4 17h2M10 17h10"/><circle cx="16" cy="7" r="2"/><circle cx="8" cy="17" r="2"/></svg>设置</button>
+  </nav>
+  <main>
+    <p id="problemText" class="problem hidden"></p>
+
+    <section id="home" class="page">
+      <header><h1><i id="statusDot" class="dot big"></i><span id="statusText">读取状态…</span></h1><button id="startStopBtn" class="primary">启动</button></header>
+      <div class="speeds">
+        <div><small>下载</small><strong id="downValue">0</strong><em id="downUnit">KB/s</em></div>
+        <div><small>上传</small><strong id="upValue">0</strong><em id="upUnit">KB/s</em></div>
       </div>
-      <div class="top-actions">
-        <button id="doctorBtn" class="button secondary compact">环境检查</button>
-        <span id="versionBadge" class="badge neutral">v—</span>
+      <hr />
+      <div class="head"><h2>隧道</h2><span class="online"></span></div>
+      <div id="tunnelLines" class="tunnel-lines"></div>
+      <hr />
+      <div class="head"><h2>远端落地</h2><span id="syncNote" class="muted"></span></div>
+      <div id="remoteList"></div>
+      <div class="head second"><h2>本地落地</h2><button id="addLocal" class="link">+ 添加自定义落地</button></div>
+      <form id="localForm" class="local-form hidden">
+        <label>名称（可选）<input id="localName" maxlength="60" /></label>
+        <label>本地端口<input id="localPort" type="number" min="1024" max="65535" required /></label>
+        <label class="grow">目标地址<input id="localHost" placeholder="IP 或域名" required /></label>
+        <label>目标端口<input id="localTarget" type="number" min="1" max="65535" placeholder="端口" required /></label>
+        <button type="button" id="cancelLocal">取消</button><button type="submit" id="saveLocal" class="primary">添加</button>
+        <p id="localProblem" class="error hidden"></p>
+      </form>
+      <div id="localList"></div>
+    </section>
+
+    <section id="lines" class="page hidden">
+      <header><h1>线路</h1><span class="online"></span></header>
+      <div id="lineList"></div>
+      <details id="lineDetails"><summary>详细数据</summary><div id="detailGrid" class="detail-grid"></div></details>
+    </section>
+
+    <section id="log" class="page hidden">
+      <header><h1>日志</h1><div class="actions"><button id="copyLogsBtn">复制</button><button id="clearLogsBtn">清空</button></div></header>
+      <pre id="logView"></pre>
+    </section>
+
+    <section id="settings" class="page hidden">
+      <header><h1>设置</h1></header>
+      <h2>配置同步</h2>
+      <label class="wide">隧道同步地址<input id="tunnelURL" type="password" autocomplete="off" /></label>
+      <label class="wide">落地同步地址<input id="landingURL" type="password" autocomplete="off" /></label>
+      <div class="row"><span id="syncStatus" class="muted"></span><div class="actions">
+        <button id="clearBtn">清除</button><button id="importBtn">导入文件</button><button id="syncBtn">立即同步</button><button id="saveProvisioningBtn" class="primary hidden">保存并同步</button>
+        <input id="importFile" type="file" accept=".json,application/json" class="hidden" />
+      </div></div>
+      <hr />
+      <div class="row"><span>后台常驻</span><input id="backgroundResident" class="switch" type="checkbox" aria-label="后台常驻" /></div>
+      <div class="row"><span>远程管理</span><div class="actions"><span id="remoteStatus" class="muted"></span><input id="remoteEnabled" class="switch" type="checkbox" aria-label="远程管理" /></div></div>
+      <div id="remotePanel" class="hidden">
+        <div class="row"><input id="remoteServer" class="grow" type="url" placeholder="控制服务器 HTTPS 地址" aria-label="控制服务器" /><button id="saveRemoteBtn">保存</button></div>
+        <div class="row"><input id="pairCode" class="grow" type="password" autocomplete="off" placeholder="一次性配对码" aria-label="配对码" /><button id="pairRemoteBtn">配对</button><button id="unpairRemoteBtn">解除配对</button></div>
       </div>
-    </header>
-
-    <main>
-      <section class="hero card">
-        <div class="hero-left">
-          <div class="eyebrow">隧道状态</div>
-          <div class="hero-status-row">
-            <span id="statusDot" class="status-dot idle"></span>
-            <h1 id="statusText">读取状态…</h1>
-          </div>
-          <p id="problemText" class="problem hidden"></p>
-          <p id="tunnelLine" class="muted hero-help"></p>
-        </div>
-        <div class="hero-right">
-          <button id="syncBtn" class="button secondary">同步配置</button>
-          <button id="startStopBtn" class="button primary large">启动转发</button>
-        </div>
-      </section>
-
-      <section class="stats-grid">
-        <div class="metric card"><span>当前连接</span><strong id="connectionsValue">0</strong></div>
-        <div class="metric card"><span>已发送</span><strong id="sentValue">0 B</strong></div>
-        <div class="metric card"><span>已接收</span><strong id="receivedValue">0 B</strong></div>
-        <div class="metric card"><span>线路</span><strong id="pathsValue">—</strong></div>
-      </section>
-
-      <section class="card section-card">
-        <div class="section-heading"><div><h2>落地</h2><p>每个落地对应一个本地端口，把其它代理软件的上游指向它。所有落地共用同一条隧道。</p></div></div>
-        <div id="entryList" class="managed-profiles"></div>
-      </section>
-
-      <section class="card section-card">
-        <div class="section-heading"><div><h2>配置来源</h2><p>填写 Provision「隧道」页的隧道同步地址和落地同步地址；没有 Provision 时可以导入配置文件。</p></div></div>
-        <div class="managed-url-row">
-          <label class="field grow"><span>隧道同步地址</span><input id="tunnelURL" type="password" autocomplete="off" placeholder="粘贴完整地址" /><small id="tunnelURLLabel">尚未配置</small></label>
-          <label class="field grow"><span>落地同步地址</span><input id="landingURL" type="password" autocomplete="off" placeholder="粘贴完整地址" /><small id="landingURLLabel">尚未配置</small></label>
-          <button id="saveProvisioningBtn" class="button primary">保存并同步</button>
-        </div>
-        <div id="managedSummary" class="managed-summary"></div>
-        <div class="form-actions split">
-          <button id="clearBtn" class="button danger-ghost">清除配置</button>
-          <button id="importBtn" class="button secondary">导入配置文件</button>
-          <input id="importFile" type="file" accept=".json,application/json" class="hidden" />
-        </div>
-      </section>
-
-      <section class="card section-card">
-        <div class="section-heading">
-          <div><h2>线路</h2><p>隧道经过的每台 Relay。</p></div>
-          <span id="schedulerStatus" class="badge neutral">Scheduler —</span>
-        </div>
-        <div id="pathGroups"></div>
-        <div id="emptyPaths" class="empty-state">启动后显示每条线路的状态。</div>
-      </section>
-
-      <section class="detail-grid">
-        <details class="card detail-card" open>
-          <summary>Stream / Lifecycle 资源</summary>
-          <div id="streamResources" class="resource-grid"></div>
-        </details>
-        <details class="card detail-card">
-          <summary>Window / Credit 资源</summary>
-          <div id="windowResources" class="resource-grid"></div>
-        </details>
-      </section>
-
-      <section class="card section-card">
-        <div class="section-heading">
-          <div><h2>日志</h2><p>仅显示本机诊断消息，不包含隧道密钥和同步地址。</p></div>
-          <div class="row-actions">
-            <button id="copyLogsBtn" class="button secondary compact">复制</button>
-            <button id="clearLogsBtn" class="button secondary compact">清空</button>
-          </div>
-        </div>
-        <pre id="logView" class="log-view">尚无日志</pre>
-      </section>
-
-      <section class="card section-card settings-section">
-        <div class="section-heading"><div><h2>设置</h2><p>后台常驻、远程管理、更新与运行环境诊断。</p></div></div>
-
-        <div class="settings-row">
-          <div><h3>后台常驻</h3><p>登录 Windows 后后台启动；异常退出按 1s → 2s → 5s → 10s → 30s 自动恢复。</p></div>
-          <label class="toggle"><input id="backgroundResident" type="checkbox" /><span></span></label>
-        </div>
-
-        <div class="settings-row stack-on-small">
-          <div><h3>远程管理</h3><p>默认关闭。只允许远端控制运行状态、配置同步、重启和签名更新，不提供远程 Shell。</p></div>
-          <div class="remote-controls">
-            <label class="toggle"><input id="remoteEnabled" type="checkbox" /><span></span></label>
-          </div>
-        </div>
-        <div class="remote-panel">
-          <div class="form-grid remote-grid">
-            <label class="field"><span>控制服务器</span><input id="remoteServer" type="url" placeholder="https://control.example.com" /></label>
-            <label class="field"><span>一次性配对码</span><input id="pairCode" type="password" autocomplete="off" placeholder="配对时填写" /></label>
-          </div>
-          <div class="row-actions align-left">
-            <button id="saveRemoteBtn" class="button secondary">保存远程管理设置</button>
-            <button id="pairRemoteBtn" class="button primary">配对</button>
-            <button id="unpairRemoteBtn" class="button danger-ghost">解除配对</button>
-            <span id="remoteStatus" class="inline-status">关闭</span>
-          </div>
-        </div>
-
-        <div class="settings-row">
-          <div><h3>应用更新</h3><p>Windows 使用与 Mac 更新通道同一枚 Ed25519 公钥验证安装器，再交给静默安装器更新。</p></div>
-          <div class="row-actions">
-            <label class="toggle"><input id="automaticUpdates" type="checkbox" /><span></span></label>
-            <button id="checkUpdatesBtn" class="button secondary">检查更新</button>
-            <button id="installUpdateBtn" class="button primary hidden">安装更新</button>
-          </div>
-        </div>
-        <div id="updateStatus" class="inline-note">自动检查已启用</div>
-      </section>
-    </main>
-
-    <div id="toast" class="toast hidden"></div>
-  </div>
+      <hr />
+      <div class="row"><span>自动检查更新</span><div class="actions"><span id="updateStatus" class="muted"></span><input id="automaticUpdates" class="switch" type="checkbox" aria-label="自动检查更新" /></div></div>
+      <div class="row"><span>版本 <span id="versionText">—</span></span><div class="actions"><button id="installUpdateBtn" class="primary hidden">安装更新</button><button id="checkUpdatesBtn">检查更新</button></div></div>
+      <div class="row"><span>运行环境诊断</span><button id="doctorBtn">检查</button></div>
+    </section>
+  </main>
+  <div id="toast" class="toast hidden" role="status"></div>
   <script src="app.js"></script>
 </body>
 </html>

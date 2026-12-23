@@ -70,11 +70,12 @@ func emit(e Event) {
 	json.NewEncoder(os.Stdout).Encode(e)
 }
 
-// ManagedInput names the two Provisioning URLs. Entries optionally limits which local
-// entries are opened.
+// ManagedInput names the two Provisioning URLs. Local adds landings of this
+// device; Entries optionally limits which entries are opened.
 type ManagedInput struct {
 	TunnelURL  string   `json:"tunnel_url"`
 	LandingURL string   `json:"landing_url"`
+	Local      []Entry  `json:"local,omitempty"`
 	Entries    []string `json:"entries,omitempty"`
 }
 
@@ -89,6 +90,11 @@ func readManagedInput(data []byte) (ManagedInput, error) {
 	if _, err := provision.ValidateURL(in.LandingURL); err != nil {
 		return in, fmt.Errorf("landing_url：%w", err)
 	}
+	for i, e := range in.Local {
+		if e.Route == "" { // only needed to select it in entries
+			in.Local[i].Route = fmt.Sprintf("local-%d", e.ListenPort)
+		}
+	}
 	return in, nil
 }
 
@@ -99,6 +105,10 @@ func fetchManaged(ctx context.Context, m ManagedInput) (TunnelConfig, error) {
 	}
 	c, err := readTunnel(data)
 	if err != nil {
+		return c, err
+	}
+	c.Local = m.Local
+	if err := c.validate(); err != nil {
 		return c, err
 	}
 	return c.selectEntries(m.Entries)

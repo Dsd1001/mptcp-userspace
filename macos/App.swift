@@ -10,6 +10,8 @@ final class Model: ObservableObject {
     @Published var configFromCache = false
     @Published var lastSync: Date?
     @Published var disabledRoutes = Set<String>()
+    @Published var localLandings: [TunnelConfig.Entry] = []
+    @Published var syncFailed = false
     @Published var entryStatus: [String: EntryStatus] = [:]
     @Published var provisioningURLs: ProvisioningURLs?
     @Published var tunnelURLInput = ""
@@ -19,6 +21,7 @@ final class Model: ObservableObject {
     private var refreshTimer: Timer?
     private var engineInput: FileHandle?
     private static let disabledRoutesKey = "tunnel-disabled-routes-v1"
+    private static let localLandingsKey = "tunnel-local-landings-v1"
     static let refreshInterval: TimeInterval = 60
     @Published var configuredSchedulerMode = ""
     @Published var effectiveSchedulerMode = ""
@@ -34,8 +37,10 @@ final class Model: ObservableObject {
     @Published var retransmits: UInt64 = 0
     @Published var resources: ResourceMetric?
     @Published var lifecycle: LifecycleMetric?
-    @Published var localStreamResourceExpanded = false
-    @Published var localWindowResourceExpanded = false
+    @Published var windowWaits: UInt64 = 0
+    @Published var rate = TransferRate()
+    @Published var pathRates: [Int: TransferRate] = [:]
+    private var rateSample: (at: TimeInterval, down: Double, up: Double, paths: [Int: TransferRate])?
     private var lastTransportEvent: UInt64 = 0
     @Published var running = false
     @Published var busy = false
@@ -245,6 +250,7 @@ final class Model: ObservableObject {
         initializeRemoteManagement()
     }
     func loadConfiguration() {
+        localLandings = UserDefaults.standard.data(forKey: Self.localLandingsKey).flatMap { try? JSONDecoder().decode([TunnelConfig.Entry].self, from: $0) } ?? []
         disabledRoutes = Set(UserDefaults.standard.stringArray(forKey: Self.disabledRoutesKey) ?? [])
         do {
             provisioningURLs = try ProvisioningURLStore.load()
@@ -266,7 +272,7 @@ final class Model: ObservableObject {
     private func adopt(_ next: TunnelConfig) throws {
         let changed = next != config
         config = next
-        let known = Set(next.landings.entries.map(\.route))
+        let known = Set((next.landings.entries + localLandings).map(\.route))
         if !disabledRoutes.isSubset(of: known) {
             disabledRoutes.formIntersection(known)
             UserDefaults.standard.set(disabledRoutes.sorted(), forKey: Self.disabledRoutesKey)
@@ -276,7 +282,7 @@ final class Model: ObservableObject {
 
     private func pushConfiguration() throws {
         guard let engineInput, let config, process?.isRunning == true else { return }
-        do { try engineInput.write(contentsOf: try config.engineInput(disabled: disabledRoutes)) }
+        do { try engineInput.write(contentsOf: try config.engineInput(disabled: disabledRoutes, local: localLandings)) }
         catch { throw Message("新配置未能送达引擎，请重启转发") }
     }
 
@@ -286,10 +292,58 @@ final class Model: ObservableObject {
         do { try pushConfiguration() } catch { problem = error.localizedDescription }
     }
 
+    // A landing of this Mac loses its port to a remote one that is switched on.
+    func portConflict(_ entry: TunnelConfig.Entry) -> Bool {
+        entry.address != nil && enabledEntries.contains { $0.listen_port == entry.listen_port }
+    }
+
+    var nextLocalPort: Int {
+        let used = Set(((config?.landings.entries ?? []) + localLandings).map(\.listen_port))
+        return (1081...65535).first { !used.contains($0) } ?? 1081
+    }
+
+    // What one line may carry, in bytes per second, when Provisioning says so.
+    func lineLimit(_ id: Int) -> Double? {
+        guard let relays = config?.tunnel.relays, relays.indices.contains(id - 1), let mbps = relays[id - 1].download_mbps, mbps > 0 else { return nil }
+        return mbps * 1_000_000 / 8
+    }
+
+    @MainActor func saveLocalLanding(_ route: String?, name: String, port: String, host: String, targetPort: String) async throws {
+        func trimmed(_ s: String) -> String { s.trimmingCharacters(in: .whitespacesAndNewlines) }
+        guard let config else { throw Message("请先完成配置同步") }
+        guard let listen = Int(trimmed(port)), (1024...65535).contains(listen) else { throw Message("本地端口需要在 1024-65535 之间") }
+        guard let to = Int(trimmed(targetPort)), (1...65535).contains(to) else { throw Message("目标端口需要在 1-65535 之间") }
+        if let other = (config.landings.entries + localLandings).first(where: { $0.route != route && $0.listen_port == listen }) {
+            throw Message("本地端口 \(listen) 已被「\(other.label)」使用")
+        }
+        let target = trimmed(host).trimmingCharacters(in: CharacterSet(charactersIn: "[]"))
+        guard !target.isEmpty else { throw Message("请填写目标地址") }
+        let address = (target.contains(":") ? "[\(target)]" : target) + ":\(to)"
+        let label = trimmed(name)
+        let entry = TunnelConfig.Entry(route: route ?? "local-" + UUID().uuidString.prefix(8).lowercased(), name: label.isEmpty ? nil : label, listen_port: listen, address: address)
+        var next = localLandings
+        if let i = next.firstIndex(where: { $0.route == entry.route }) { next[i] = entry } else { next.append(entry) }
+        try await check(config, local: next)
+        try storeLocalLandings(next)
+        append("本地落地「\(entry.label)」已保存")
+    }
+
+    func removeLocalLanding(_ route: String) {
+        disabledRoutes.remove(route)
+        UserDefaults.standard.set(disabledRoutes.sorted(), forKey: Self.disabledRoutesKey)
+        do { try storeLocalLandings(localLandings.filter { $0.route != route }) } catch { problem = error.localizedDescription }
+    }
+
+    private func storeLocalLandings(_ next: [TunnelConfig.Entry]) throws {
+        UserDefaults.standard.set(try JSONEncoder().encode(next), forKey: Self.localLandingsKey)
+        localLandings = next
+        try pushConfiguration()
+    }
+
     // Runs the engine once to check a configuration, off the main thread.
-    private func check(_ config: TunnelConfig) async throws {
+    private func check(_ config: TunnelConfig, local: [TunnelConfig.Entry] = []) async throws {
         guard let engine = Self.engineURL else { throw Message("安装包缺少传输引擎") }
-        let data = try config.engineInput(disabled: [])
+        let data = try config.engineInput(disabled: [], local: local)
         let failure: String? = try await Task.detached {
             let child = Process(), input = Pipe(), output = Pipe()
             child.executableURL = engine; child.arguments = ["validate"]
@@ -344,9 +398,10 @@ final class Model: ObservableObject {
             try ProvisioningURLStore.delete()
             try ImportedTunnelStore.delete()
             try? TunnelCacheStore.delete()
-            UserDefaults.standard.removeObject(forKey: Self.disabledRoutesKey)
+            disabledRoutes.formIntersection(localLandings.map(\.route)) // the landings of this Mac stay
+            UserDefaults.standard.set(disabledRoutes.sorted(), forKey: Self.disabledRoutesKey)
             provisioningURLs = nil; tunnelURLInput = ""; landingURLInput = ""; provisioningStatus = "未配置"
-            config = nil; configFromCache = false; lastSync = nil; disabledRoutes = []; entryStatus = [:]; problem = nil
+            config = nil; configFromCache = false; lastSync = nil; syncFailed = false; entryStatus = [:]; problem = nil
             append("配置已清除")
         } catch { problem = error.localizedDescription }
     }
@@ -381,7 +436,7 @@ final class Model: ObservableObject {
                 }
                 let now = Date()
                 try TunnelCacheStore.save(result.response, urls: urls, fetchedAt: now)
-                self.lastSync = now; self.configFromCache = false
+                self.lastSync = now; self.configFromCache = false; self.syncFailed = false
                 self.provisioningStatus = "已同步"
                 self.provisioningSyncing = false
                 try self.adopt(result.config)
@@ -393,6 +448,7 @@ final class Model: ObservableObject {
                     self.syncProvisioning(startAfterSync: startAfterSync, automatic: automatic, quiet: quiet)
                     return
                 }
+                self.syncFailed = true
                 self.provisioningStatus = self.config == nil ? "同步失败" : "同步失败，继续使用现有配置"
                 if !quiet {
                     self.problem = "同步失败：\(error.localizedDescription)"
@@ -440,7 +496,7 @@ final class Model: ObservableObject {
         try ProvisioningURLStore.delete()
         try? TunnelCacheStore.delete()
         provisioningURLs = nil; provisioningStatus = "来自导入的文件"
-        configFromCache = false; lastSync = nil; problem = nil
+        configFromCache = false; lastSync = nil; syncFailed = false; problem = nil
         try adopt(next)
         append("配置文件已导入")
     }
@@ -482,13 +538,14 @@ final class Model: ObservableObject {
             var data = Data()
             if forwarding {
                 guard let config else { throw Message("还没有配置，请先填写同步地址") }
-                data = try config.engineInput(disabled: disabledRoutes)
+                data = try config.engineInput(disabled: disabledRoutes, local: localLandings)
             }
             problem = nil; busy = true; status = checking ? "检查环境中" : "正在建立隧道"
             entryStatus = [:]
             paths = 0; connections = 0; sent = 0; received = 0
             tcpPaths = []
             reorderBytes = 0; reorderPeak = 0; pendingBytes = 0; retransmits = 0
+            windowWaits = 0; resetRates()
             resources = nil; lifecycle = nil; lastTransportEvent = 0
             configuredSchedulerMode = ""; effectiveSchedulerMode = ""; schedulerModeSwitches = 0; lastSchedulerModeReason = ""
             let child = Process(); child.executableURL = engine; child.arguments = [action]
@@ -556,6 +613,21 @@ final class Model: ObservableObject {
         }
     }
 
+    private func resetRates() { rateSample = nil; rate = TransferRate(); pathRates = [:] }
+
+    private func measureRates(now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let totals = Dictionary(tcpPaths.map { ($0.id, TransferRate(down: Double($0.received), up: Double($0.sent))) }, uniquingKeysWith: { $1 })
+        let last = rateSample
+        rateSample = (now, Double(received), Double(sent), totals)
+        guard let last, now - last.at > 0.2 else { return }
+        // Counters start again with a new Session or line.
+        func per(_ new: Double, _ old: Double) -> Double { max(0, new - old) / (now - last.at) }
+        rate = TransferRate(down: per(Double(received), last.down), up: per(Double(sent), last.up))
+        pathRates = totals.reduce(into: [:]) { out, item in
+            if let old = last.paths[item.key] { out[item.key] = TransferRate(down: per(item.value.down, old.down), up: per(item.value.up, old.up)) }
+        }
+    }
+
     func receive(_ event: EngineEvent) {
             receiveSchedulerEvent(event)
             switch event.kind {
@@ -568,11 +640,14 @@ final class Model: ObservableObject {
                 tcpPaths = event.path_stats ?? []
                 reorderBytes = event.reorder_bytes ?? 0; reorderPeak = event.reorder_peak ?? 0
                 pendingBytes = event.pending_bytes ?? 0; retransmits = event.retransmits ?? 0
+                windowWaits = event.window_waits ?? 0
+                if event.kind == "listening" { resetRates() }
+                measureRates()
                 status = "运行中 · \(paths)/\(tcpPaths.count) 条线路"
             case "reconnecting":
                 running = false; busy = true
                 status = "隧道重连中"; problem = visible(event.message)
-                paths = 0; tcpPaths = []
+                paths = 0; tcpPaths = []; resetRates()
             case "connecting": running = false; busy = true; status = "正在建立隧道"
             case "config_rejected", "error": problem = visible(event.message)
             default: break
@@ -620,49 +695,29 @@ final class Model: ObservableObject {
 
 }
 
-private struct DeskCard<Content: View>: View {
-    let content: Content
-    init(@ViewBuilder content: () -> Content) { self.content = content() }
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) { content }
-            .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(Color(nsColor: .controlBackgroundColor))
-            .overlay(RoundedRectangle(cornerRadius: 16).stroke(Color.black.opacity(0.08), lineWidth: 1))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-    }
-}
+// Rates shown in the window, from two consecutive reports of one Session.
+struct TransferRate: Equatable { var down = 0.0, up = 0.0 }
 
-private struct DeskMetricTile: View {
-    let label: String
-    let value: String
-    let detail: String
-    var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Text(label).font(.system(size: 11, weight: .medium)).foregroundColor(.secondary)
-            Text(value).font(.system(size: 19, weight: .semibold, design: .rounded)).lineLimit(1)
-            Text(detail).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.8))
-        .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.black.opacity(0.06), lineWidth: 1))
-        .clipShape(RoundedRectangle(cornerRadius: 12))
+enum DeskFormat {
+    static func size(_ bytes: Int64) -> String {
+        let value = Double(bytes)
+        if value < 999_500 { return "\(Int((value / 1000).rounded())) KB" }
+        if value < 999_950_000 { return String(format: "%.1f MB", value / 1_000_000) }
+        return String(format: "%.2f GB", value / 1_000_000_000)
     }
-}
-
-private struct DeskStatusPill: View {
-    let running: Bool
-    let text: String
-    var body: some View {
-        HStack(spacing: 7) {
-            Circle().fill(running ? Color.green : Color.gray.opacity(0.65)).frame(width: 8, height: 8)
-            Text(text).font(.system(size: 11, weight: .semibold))
-        }
-        .padding(.horizontal, 10).padding(.vertical, 7)
-        .background((running ? Color.green : Color.gray).opacity(0.12))
-        .foregroundColor(running ? .green : .secondary)
-        .clipShape(Capsule())
+    static func speed(_ bytesPerSecond: Double) -> (value: String, unit: String) {
+        if bytesPerSecond < 99_500 { return (String(Int((bytesPerSecond / 1000).rounded())), "KB/s") }
+        return (String(format: "%.1f", bytesPerSecond / 1_000_000), "MB/s")
+    }
+    static func speedText(_ bytesPerSecond: Double) -> String { let s = speed(bytesPerSecond); return "\(s.value) \(s.unit)" }
+    static func since(_ stamp: String?, now: Date = Date()) -> String? {
+        guard let stamp, !stamp.isEmpty else { return nil }
+        // The engine writes nanoseconds, which ISO8601DateFormatter refuses.
+        let whole = stamp.replacingOccurrences(of: #"\.\d+"#, with: "", options: .regularExpression)
+        guard let date = ISO8601DateFormatter().date(from: whole) else { return nil }
+        let minutes = Int(now.timeIntervalSince(date) / 60)
+        if minutes < 1 { return "刚刚断开" }
+        return minutes < 60 ? "\(minutes) 分钟前断开" : "\(minutes / 60) 小时前断开"
     }
 }
 
@@ -673,151 +728,314 @@ private struct DeskSidebarItem: View {
     let action: () -> Void
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 10) {
+            HStack(spacing: 9) {
                 Image(systemName: icon).frame(width: 17)
                 Text(title)
                 Spacer()
             }
-            .font(.system(size: 12, weight: selected ? .semibold : .regular))
+            .font(.system(size: 13, weight: selected ? .semibold : .regular))
             .foregroundColor(selected ? .primary : .secondary)
-            .padding(.horizontal, 10).padding(.vertical, 9)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(selected ? Color.accentColor.opacity(0.12) : Color.clear)
-            .clipShape(RoundedRectangle(cornerRadius: 10))
-            .contentShape(RoundedRectangle(cornerRadius: 10))
+            .padding(.horizontal, 10).frame(height: 32)
+            .background(selected ? Color.primary.opacity(0.09) : Color.clear)
+            .clipShape(RoundedRectangle(cornerRadius: 7))
+            .contentShape(RoundedRectangle(cornerRadius: 7))
         }
         .buttonStyle(.plain)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+private struct DeskDot: View {
+    var color: Color
+    var size: CGFloat = 7
+    var body: some View { Circle().fill(color).frame(width: size, height: size) }
+}
+
+// @State needs a macro plugin that the Command Line Tools do not have.
+private final class LandingDraft: ObservableObject {
+    @Published var name: String
+    @Published var port: String
+    @Published var host: String
+    @Published var targetPort: String
+    @Published var problem: String?
+    @Published var saving = false
+    init(_ entry: TunnelConfig.Entry?, port free: Int) {
+        name = entry?.name ?? ""; port = String(entry?.listen_port ?? free)
+        host = entry?.target?.host ?? ""; targetPort = entry?.target?.port ?? ""
+    }
+}
+
+private final class PageState: ObservableObject {
+    @Published var adding: Bool
+    @Published var editing: String?
+    @Published var details: Bool
+    init(adding: Bool, details: Bool) { self.adding = adding; self.details = details }
+}
+
+// The form that adds or changes a landing of this Mac.
+private struct LocalLandingForm: View {
+    @ObservedObject var model: Model
+    var editing: TunnelConfig.Entry?
+    var close: () -> Void
+    @StateObject private var draft: LandingDraft
+
+    init(model: Model, editing: TunnelConfig.Entry?, close: @escaping () -> Void) {
+        self.model = model; self.editing = editing; self.close = close
+        _draft = StateObject(wrappedValue: LandingDraft(editing, port: model.nextLocalPort))
+    }
+
+    private func field(_ title: String, _ prompt: String, _ text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 12)).foregroundColor(.secondary)
+            TextField(title, text: text, prompt: Text(prompt)).labelsHidden().textFieldStyle(.roundedBorder)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .bottom, spacing: 10) {
+                field("名称（可选）", "", $draft.name).frame(minWidth: 80, maxWidth: 130)
+                field("本地端口", "1084", $draft.port).frame(width: 70)
+                field("目标地址", "IP 或域名", $draft.host)
+                field("目标端口", "端口", $draft.targetPort).frame(width: 70)
+                Button("取消", action: close)
+                Button(editing == nil ? "添加" : "保存", action: save).buttonStyle(.borderedProminent)
+                    .disabled(draft.saving || draft.port.isEmpty || draft.host.isEmpty || draft.targetPort.isEmpty)
+            }
+            .onSubmit(save)
+            if let problem = draft.problem { Text(problem).font(.system(size: 12)).foregroundColor(.red) }
+        }
+        .padding(14).background(Color.primary.opacity(0.045)).clipShape(RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func save() {
+        guard !draft.saving else { return }
+        draft.saving = true; draft.problem = nil
+        Task { @MainActor in
+            do {
+                try await model.saveLocalLanding(editing?.route, name: draft.name, port: draft.port, host: draft.host, targetPort: draft.targetPort)
+                close()
+            } catch { draft.problem = error.localizedDescription }
+            draft.saving = false
+        }
     }
 }
 
 struct DesktopView: View {
     @ObservedObject var model = Model.shared
     @ObservedObject var updater = AppUpdater.shared
+    @StateObject private var ui: PageState
+
+    // Lets the UI test render the form and the details already open.
+    init(adding: Bool = false, details: Bool = false) {
+        _ui = StateObject(wrappedValue: PageState(adding: adding, details: details))
+    }
 
     var body: some View {
-        ZStack {
-            Color(nsColor: .windowBackgroundColor).ignoresSafeArea()
-            HStack(spacing: 0) {
-                sidebar
-                Divider()
-                VStack(spacing: 0) {
-                    topbar
-                    Divider()
-                    ScrollView {
-                        pageContent
-                            .padding(.horizontal, 22)
-                            .padding(.vertical, 20)
-                    }
-                }
+        HStack(spacing: 0) {
+            sidebar
+            Divider()
+            VStack(alignment: .leading, spacing: 0) {
+                header.padding(.bottom, 18)
+                if let problem = model.problem, !problem.isEmpty { problemBanner(problem).padding(.bottom, 16) }
+                page
             }
+            .padding(.horizontal, 28).padding(.top, 32)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .background(Color(nsColor: .controlBackgroundColor))
         }
-        .frame(minWidth: 700, minHeight: 620)
+        .font(.system(size: 13))
+        .ignoresSafeArea()
+        .frame(minWidth: 780, minHeight: 560)
     }
 
     private var sidebar: some View {
-        VStack(alignment: .leading, spacing: 17) {
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 10).fill(LinearGradient(colors: [.indigo, .blue], startPoint: .topLeading, endPoint: .bottomTrailing))
-                    Image(systemName: "point.3.connected.trianglepath.dotted").foregroundColor(.white).font(.system(size: 17, weight: .semibold))
-                }.frame(width: 34, height: 34)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("MPTCP Desk").font(.system(size: 14, weight: .semibold))
-                    Text("共享隧道").font(.system(size: 10)).foregroundColor(.secondary)
-                }
-            }
-            Divider()
-            Text("WORKSPACE").font(.system(size: 10, weight: .bold)).foregroundColor(.secondary)
-            DeskSidebarItem(title: "连接概览", icon: "bolt.horizontal.circle", selected: model.tab == 0) { model.tab = 0 }
-            DeskSidebarItem(title: "线路诊断", icon: "waveform.path.ecg", selected: model.tab == 2) { model.tab = 2 }
-            DeskSidebarItem(title: "运行日志", icon: "doc.text.magnifyingglass", selected: model.tab == 1) { model.tab = 1 }
+        VStack(spacing: 2) {
+            DeskSidebarItem(title: "首页", icon: "house", selected: model.tab == 0) { model.tab = 0 }
+            DeskSidebarItem(title: "线路", icon: "waveform.path.ecg", selected: model.tab == 2) { model.tab = 2 }
+            DeskSidebarItem(title: "日志", icon: "doc.text", selected: model.tab == 1) { model.tab = 1 }
             DeskSidebarItem(title: "设置", icon: "slider.horizontal.3", selected: model.tab == 3) { model.tab = 3 }
-            Spacer(minLength: 12)
-            VStack(alignment: .leading, spacing: 8) {
-                Text("CURRENT STATE").font(.system(size: 10, weight: .bold)).foregroundColor(.secondary)
-                DeskStatusPill(running: model.running, text: model.status)
-                Text(model.provisioningStatus)
-                    .font(.system(size: 10)).foregroundColor(.secondary)
-                if model.remoteManagementEnabled {
-                    Label(model.remoteControlConnected ? "设备已连接" : model.remoteControlStatus, systemImage: "lock.shield")
-                        .font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1)
-                }
-            }
-        }
-        .padding(16)
-        .frame(width: 168)
-        .frame(maxHeight: .infinity, alignment: .topLeading)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.72))
-    }
-
-    private var topbar: some View {
-        HStack(spacing: 12) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(pageTitle).font(.system(size: 19, weight: .semibold))
-                Text(pageSubtitle).font(.system(size: 11)).foregroundColor(.secondary)
-            }
             Spacer()
-            DeskStatusPill(running: model.running, text: model.status)
-            if model.running || model.busy {
-                Button { model.stop() } label: { Label("停止", systemImage: "stop.fill") }
-                    .buttonStyle(.bordered)
-                    .tint(.red)
-                    .disabled(model.status == "停止中")
-            } else {
-                Button { model.startForwarding() } label: { Label("启动转发", systemImage: "play.fill") }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
-                    .disabled(model.provisioningSyncing || (model.config == nil && !model.provisioned))
-            }
         }
-        .padding(.horizontal, 22).padding(.vertical, 14)
+        .padding(.horizontal, 10).padding(.top, 52)
+        .frame(width: 160)
+        .background(Color.primary.opacity(0.045)).background(Color(nsColor: .windowBackgroundColor))
     }
 
-    private var pageTitle: String {
-        switch model.tab { case 0: return "连接概览"; case 1: return "运行日志"; case 2: return "线路诊断"; default: return "设置" }
+    @ViewBuilder private var header: some View {
+        HStack(spacing: 10) {
+            switch model.tab {
+            case 0:
+                DeskDot(color: model.running ? .green : model.busy ? .orange : model.problem != nil ? .red : .gray, size: 10)
+                Text(model.running ? "运行中" : model.status).font(.system(size: 20, weight: .semibold)).lineLimit(1)
+                Spacer()
+                if model.running || model.busy {
+                    Button("停止") { model.stop() }.disabled(model.status == "停止中")
+                } else {
+                    Button("启动") { model.startForwarding() }.buttonStyle(.borderedProminent)
+                        .disabled(model.provisioningSyncing || (model.config == nil && !model.provisioned))
+                }
+            case 1:
+                Text("日志").font(.system(size: 20, weight: .semibold))
+                Spacer()
+                Button("复制") { copy(model.logs.joined(separator: "\n")) }.disabled(model.logs.isEmpty)
+                Button("清空") { model.logs.removeAll() }.disabled(model.logs.isEmpty)
+            case 2:
+                Text("线路").font(.system(size: 20, weight: .semibold))
+                Spacer()
+                onlineBadge
+            default:
+                Text("设置").font(.system(size: 20, weight: .semibold))
+                Spacer()
+            }
+        }
+        .controlSize(.large).frame(height: 30)
     }
-    private var pageSubtitle: String {
-        switch model.tab { case 0: return "落地、配置来源与当前状态"; case 1: return "引擎事件和恢复记录"; case 2: return "隧道经过的每台 Relay"; default: return "远程管理、后台常驻和更新" }
-    }
-    @ViewBuilder private var pageContent: some View {
-        switch model.tab {
-        case 0: overview
-        case 1: logPage
-        case 2: diagnosticsPage
-        default: settingsPage
+
+    @ViewBuilder private var page: some View {
+        if model.tab == 1 { logPage } else {
+            ScrollView {
+                Group {
+                    switch model.tab {
+                    case 0: homePage
+                    case 2: linesPage
+                    default: settingsPage
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .topLeading).padding(.bottom, 24)
+            }
         }
     }
 
-    private var overview: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            if let problem = model.problem, !problem.isEmpty {
-                Label(problem, systemImage: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11)).foregroundColor(.red)
-                    .padding(12).frame(maxWidth: .infinity, alignment: .leading)
-                    .background(Color.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 12))
+    private func problemBanner(_ text: String) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Image(systemName: "exclamationmark.triangle.fill")
+            Text(text).textSelection(.enabled)
+            Spacer()
+            Button { model.problem = nil } label: { Image(systemName: "xmark") }.buttonStyle(.plain).accessibilityLabel("关闭提示")
+        }
+        .font(.system(size: 12)).foregroundColor(.red)
+        .padding(.horizontal, 12).padding(.vertical, 9)
+        .background(Color.red.opacity(0.08)).clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    private func title(_ text: String) -> some View { Text(text).font(.system(size: 14, weight: .semibold)) }
+
+    @ViewBuilder private var onlineBadge: some View {
+        let total = model.tcpPaths.count
+        if total > 0 {
+            HStack(spacing: 7) {
+                DeskDot(color: model.paths == total ? .green : model.paths > 0 ? .orange : .red, size: 8)
+                Text("\(model.paths)/\(total) 在线").fontWeight(.semibold).monospacedDigit()
             }
-            HStack(spacing: 9) {
-                DeskMetricTile(label: "线路", value: model.tcpPaths.isEmpty ? "—" : "\(model.paths) / \(model.tcpPaths.count)", detail: "在线 Relay")
-                DeskMetricTile(label: "连接", value: String(model.connections), detail: "当前连接")
-                DeskMetricTile(label: "上传", value: Self.bytes(model.sent), detail: "累计发送")
-                DeskMetricTile(label: "下载", value: Self.bytes(model.received), detail: "累计接收")
-            }
-            landingCard
-            sourceCard
+        } else {
+            Text(model.busy ? "连接中" : "未连接").foregroundColor(.secondary)
         }
     }
 
-    private var landingCard: some View {
-        DeskCard {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("落地").font(.system(size: 15, weight: .semibold))
-                Text("每个落地对应一个本地端口，把其它代理软件的上游指向它。所有落地共用同一条隧道。").font(.system(size: 11)).foregroundColor(.secondary)
+    // MARK: Home
+
+    private var homePage: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 0) {
+                speed("下载", model.rate.down)
+                speed("上传", model.rate.up)
             }
-            let entries = model.config?.landings.entries ?? []
-            if entries.isEmpty {
-                Text(model.config == nil ? "同步后显示落地列表。" : "这条隧道还没有落地。").font(.system(size: 11)).foregroundColor(.secondary)
+            Divider().padding(.vertical, 20)
+            HStack { title("隧道"); Spacer(); onlineBadge }
+            if !model.tcpPaths.isEmpty {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 24), count: 4), spacing: 6) {
+                    ForEach(model.tcpPaths) { path in
+                        HStack(spacing: 7) {
+                            DeskDot(color: path.connected ? .green : .red, size: 6)
+                            Text("线路 \(path.id)")
+                            Spacer(minLength: 2)
+                            Text(path.connected ? "\(Int(path.rtt_ms.rounded())) ms" : "离线")
+                                .foregroundColor(path.connected ? .secondary : .red).monospacedDigit()
+                        }
+                        .font(.system(size: 12)).lineLimit(1).frame(height: 24)
+                    }
+                }
+                .padding(.top, 6)
             }
-            ForEach(entries) { landingRow($0) }
+            Divider().padding(.vertical, 20)
+            remoteLandings
+            if model.config != nil || !model.localLandings.isEmpty { VStack(alignment: .leading, spacing: 0) { localLandings }.padding(.top, 24) }
+        }
+    }
+
+    private func speed(_ label: String, _ value: Double) -> some View {
+        let shown = DeskFormat.speed(model.running ? value : 0)
+        return VStack(alignment: .leading, spacing: 0) {
+            Text(label).font(.system(size: 12)).foregroundColor(.secondary)
+            HStack(alignment: .firstTextBaseline, spacing: 5) {
+                Text(shown.value).font(.system(size: 30, weight: .semibold)).monospacedDigit()
+                Text(shown.unit).foregroundColor(.secondary)
+            }
+        }
+        .frame(width: 170, alignment: .leading)
+        .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder private var remoteLandings: some View {
+        HStack {
+            title("远端落地")
+            Spacer()
+            if model.syncFailed { Text(model.provisioningStatus).font(.system(size: 12)).foregroundColor(.orange) }
+            else if let date = model.lastSync { Text("已同步 \(date.formatted(date: .omitted, time: .shortened))").font(.system(size: 12)).foregroundColor(.secondary) }
+        }
+        .frame(minHeight: 26)
+        if let config = model.config {
+            if config.landings.entries.isEmpty { empty("还没有远端落地") } else {
+                landingHeader
+                ForEach(config.landings.entries) { landingRow($0) }
+            }
+        } else if model.provisioned {
+            empty(model.provisioningSyncing ? "正在同步…" : "还没有同步到配置")
+        } else {
+            HStack { empty("还没有配置"); Button("去设置") { model.tab = 3 }.buttonStyle(.link) }
+        }
+    }
+
+    @ViewBuilder private var localLandings: some View {
+        HStack {
+            title("本地落地")
+            Spacer()
+            if !ui.adding { Button("+ 添加自定义落地") { ui.editing = nil; ui.adding = true }.buttonStyle(.link).disabled(model.config == nil) }
+        }
+        .frame(minHeight: 26)
+        if ui.adding { LocalLandingForm(model: model, editing: nil) { ui.adding = false }.padding(.vertical, 6) }
+        if model.localLandings.isEmpty {
+            if !ui.adding { empty("还没有本地落地") }
+        } else {
+            landingHeader
+            ForEach(model.localLandings) { entry in
+                if ui.editing == entry.route {
+                    LocalLandingForm(model: model, editing: entry) { ui.editing = nil }.padding(.vertical, 6)
+                } else { landingRow(entry) }
+            }
+        }
+    }
+
+    private func empty(_ text: String) -> some View { Text(text).foregroundColor(.secondary).padding(.vertical, 8) }
+
+    private func landingColumns<A: View, B: View, C: View, D: View, E: View, F: View>(_ toggle: A, _ name: B, _ port: C, _ count: D, _ used: E, _ actions: F) -> some View {
+        HStack(spacing: 0) {
+            toggle.frame(width: 48, alignment: .leading)
+            name.frame(maxWidth: .infinity, alignment: .leading)
+            port.frame(width: 86, alignment: .leading)
+            count.frame(width: 66, alignment: .leading)
+            used.frame(width: 92, alignment: .leading)
+            actions.frame(width: 52, alignment: .trailing)
+        }
+        .monospacedDigit()
+    }
+
+    private var landingHeader: some View {
+        VStack(spacing: 0) {
+            landingColumns(Text(""), Text("名称"), Text("本地端口"), Text("连接"), Text("已用流量"), Text(""))
+                .font(.system(size: 12)).foregroundColor(.secondary).frame(height: 28)
+            Divider()
         }
     }
 
@@ -825,184 +1043,194 @@ struct DesktopView: View {
         let enabled = !model.disabledRoutes.contains(entry.route)
         let live = model.running && enabled ? model.entryStatus[entry.route] : nil
         let address = "127.0.0.1:\(entry.listen_port)"
-        let usage = live.map { "\($0.connections) 个连接 · ↓ \(Self.bytes($0.received)) · ↑ \(Self.bytes($0.sent))" } ?? (!enabled ? "已停用" : model.running ? "正在打开…" : "未运行")
-        return HStack(spacing: 10) {
-            Toggle("启用 \(entry.label)", isOn: Binding(get: { enabled }, set: { model.setEntryEnabled(entry.route, $0) })).labelsHidden().toggleStyle(.checkbox)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(entry.label).font(.system(size: 12, weight: .semibold))
-                Text("\(address) · TCP\(entry.udp == true ? " / UDP" : "") · \(usage)").font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
-                if let error = live?.last_error, !error.isEmpty { Text("最近错误：\(error)").font(.system(size: 10)).foregroundColor(.orange).lineLimit(2) }
-            }
-            Spacer()
-            Button { copy(address) } label: { Image(systemName: "doc.on.doc") }.buttonStyle(.borderless).help("复制 \(address)")
+        let trouble = enabled && model.portConflict(entry) ? "端口冲突，请改用其它本地端口" : live?.last_error
+        return VStack(spacing: 0) {
+            landingColumns(
+                Toggle("启用 \(entry.label)", isOn: Binding(get: { enabled }, set: { model.setEntryEnabled(entry.route, $0) }))
+                    .labelsHidden().toggleStyle(.switch).controlSize(.mini),
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(entry.label).fontWeight(.semibold).lineLimit(1)
+                    if let target = entry.address, target != entry.label { Text(target).font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1).truncationMode(.middle) }
+                    if let trouble, !trouble.isEmpty { Text(trouble).font(.system(size: 12)).foregroundColor(.orange).lineLimit(1).help(trouble) }
+                }.opacity(enabled ? 1 : 0.5),
+                Text(String(entry.listen_port)),
+                Text(live.map { String($0.connections + ($0.udp_flows ?? 0)) } ?? "—"),
+                Text(live.map { DeskFormat.size($0.sent + $0.received) } ?? "—"),
+                HStack(spacing: 10) {
+                    Button { copy(address) } label: { Image(systemName: "doc.on.doc") }.help("复制 \(address)").accessibilityLabel("复制 \(address)")
+                    if entry.address != nil {
+                        Menu {
+                            Button("编辑") { ui.adding = false; ui.editing = entry.route }
+                            Button("删除", role: .destructive) { model.removeLocalLanding(entry.route) }
+                        } label: { Image(systemName: "ellipsis") }
+                            .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().accessibilityLabel("更多操作")
+                    }
+                }.buttonStyle(.borderless).foregroundColor(.secondary)
+            )
+            .padding(.vertical, 6).frame(minHeight: 44)
+            Divider()
         }
-        .padding(10).background(enabled ? Color.indigo.opacity(0.07) : Color.black.opacity(0.025)).clipShape(RoundedRectangle(cornerRadius: 10))
+    }
+
+    // MARK: Lines
+
+    private var linesPage: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            if model.tcpPaths.isEmpty { empty("启动后显示每条线路") } else {
+                lineColumns(Text("线路"), Text("延迟"), Text("下载"), Text("上传"), Text("已用流量"), Text("重连"))
+                    .font(.system(size: 12)).foregroundColor(.secondary).frame(height: 28)
+                Divider()
+                ForEach(model.tcpPaths) { lineRow($0); Divider() }
+                Button { ui.details.toggle() } label: {
+                    HStack(spacing: 6) { Image(systemName: ui.details ? "chevron.down" : "chevron.right").font(.system(size: 10, weight: .semibold)).frame(width: 12); Text("详细数据") }
+                        .foregroundColor(.secondary).contentShape(Rectangle())
+                }
+                .buttonStyle(.plain).padding(.top, 18)
+                if ui.details { detailGrid.padding(.top, 8) }
+            }
+        }
+    }
+
+    private func lineColumns<A: View, B: View, C: View, D: View, E: View, F: View>(_ name: A, _ delay: B, _ down: C, _ up: D, _ used: E, _ again: F) -> some View {
+        HStack(spacing: 0) {
+            name.frame(width: 88, alignment: .leading)
+            delay.frame(width: 68, alignment: .leading)
+            down.frame(maxWidth: .infinity, alignment: .leading)
+            up.frame(width: 86, alignment: .leading)
+            used.frame(width: 86, alignment: .leading)
+            again.frame(width: 36, alignment: .trailing)
+        }
+        .monospacedDigit()
+    }
+
+    private func lineRow(_ path: PathMetric) -> some View {
+        let rate = model.pathRates[path.id] ?? TransferRate()
+        return lineColumns(
+            HStack(spacing: 8) { DeskDot(color: path.connected ? .green : .red); Text("线路 \(path.id)").fontWeight(.semibold) },
+            Text(path.connected ? "\(Int(path.rtt_ms.rounded())) ms" : "离线").foregroundColor(path.connected ? .primary : .red),
+            Group {
+                if path.connected {
+                    HStack(spacing: 12) {
+                        Text(DeskFormat.speedText(rate.down)).frame(width: 72, alignment: .leading)
+                        if let limit = model.lineLimit(path.id) {
+                            GeometryReader { box in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.primary.opacity(0.09))
+                                    Capsule().fill(Color.accentColor).frame(width: box.size.width * min(1, max(0, rate.down / limit)))
+                                }
+                            }
+                            .frame(height: 5).padding(.trailing, 28).accessibilityHidden(true)
+                        }
+                    }
+                } else {
+                    Text((DeskFormat.since(path.disconnected_at).map { $0 + "，" } ?? "") + "正在重连").foregroundColor(.red).lineLimit(1)
+                }
+            },
+            Text(path.connected ? DeskFormat.speedText(rate.up) : "—"),
+            Text(DeskFormat.size(Int64(clamping: path.sent) + Int64(clamping: path.received))),
+            Text(String((path.carrier_connections ?? 1) > 0 ? (path.carrier_connections ?? 1) - 1 : 0))
+        )
+        .frame(height: 46)
+    }
+
+    private var detailGrid: some View {
+        let queued = model.tcpPaths.reduce(0) { $0 + $1.queue_bytes }
+        let rows: [(String, String)] = [
+            ("调度模式", Model.schedulerTitle(model.effectiveSchedulerMode)), ("当前连接", String(model.connections)),
+            ("重传", String(model.retransmits)), ("等待确认", DeskFormat.size(Int64(model.pendingBytes))),
+            ("发送队列", DeskFormat.size(Int64(queued))), ("重排缓存", DeskFormat.size(Int64(model.reorderBytes))),
+            ("重排峰值", DeskFormat.size(Int64(model.reorderPeak))), ("窗口等待", String(model.windowWaits)),
+        ]
+        return LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 48), count: 2), spacing: 0) {
+            ForEach(rows, id: \.0) { row in
+                VStack(spacing: 0) {
+                    HStack { Text(row.0).foregroundColor(.secondary); Spacer(); Text(row.1).monospacedDigit() }.frame(height: 30)
+                    Divider()
+                }
+            }
+        }
+    }
+
+    // MARK: Log and settings
+
+    private var logPage: some View {
+        ScrollView {
+            Text(model.logs.isEmpty ? "暂无日志" : model.logs.joined(separator: "\n"))
+                .font(.system(size: 12, design: .monospaced)).foregroundColor(model.logs.isEmpty ? .secondary : .primary)
+                .textSelection(.enabled).frame(maxWidth: .infinity, alignment: .topLeading).padding(.bottom, 24)
+        }
     }
 
     private func urlField(_ title: String, _ text: Binding<String>) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.system(size: 11)).foregroundColor(.secondary)
-            SecureField(model.provisioned ? "已保存；粘贴新地址可更换" : "粘贴完整地址", text: text).textFieldStyle(.roundedBorder)
+            Text(title).font(.system(size: 12)).foregroundColor(.secondary)
+            SecureField(title, text: text, prompt: Text(model.provisioned ? "已保存，粘贴新地址可更换" : "粘贴完整地址")).labelsHidden().textFieldStyle(.roundedBorder)
         }
     }
 
-    private var sourceCard: some View {
-        DeskCard {
-            VStack(alignment: .leading, spacing: 4) {
-                Text("配置来源").font(.system(size: 15, weight: .semibold))
-                Text("填写 Provision「隧道」页的隧道同步地址和落地同步地址；没有 Provision 时可以导入配置文件。").font(.system(size: 11)).foregroundColor(.secondary)
-            }
-            HStack(alignment: .bottom, spacing: 8) {
-                urlField("隧道同步地址", $model.tunnelURLInput)
-                urlField("落地同步地址", $model.landingURLInput)
-                Button("保存并同步") { model.saveProvisioningURLs() }
-                    .disabled(model.provisioningSyncing || (model.tunnelURLInput + model.landingURLInput).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-            if let config = model.config {
-                Text("\(config.name ?? "隧道") · \(config.tunnel.relays.count) 台 Relay · 调度 \(Model.schedulerTitle(config.tunnel.scheduler_mode ?? "auto"))").font(.system(size: 11))
-            }
-            HStack(spacing: 8) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(model.provisioningStatus)
-                    if let config = model.config, let date = model.lastSync {
-                        Text("隧道版本 \(config.tunnel.revision ?? "—") · 落地版本 \(config.landings.revision ?? "—") · \(date.formatted(date: .abbreviated, time: .shortened))")
-                    }
-                }.font(.system(size: 10)).foregroundColor(.secondary)
-                Spacer()
-                if model.provisioned { Button { model.syncProvisioning() } label: { Label("同步", systemImage: "arrow.clockwise") }.disabled(model.provisioningSyncing) }
-                Button { model.importTunnel() } label: { Label("导入文件", systemImage: "square.and.arrow.down") }.disabled(model.provisioningSyncing)
-                if model.config != nil || model.provisioned { Button("清除") { model.clearConfiguration() }.disabled(model.running || model.busy || model.provisioningSyncing) }
-            }
-        }
-    }
-
-    private var diagnosticsPage: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            schedulerSummary(configured: model.configuredSchedulerMode, effective: model.effectiveSchedulerMode, switches: model.schedulerModeSwitches, reason: model.lastSchedulerModeReason)
-            pathOverview(model.tcpPaths)
-            HStack(spacing: 9) {
-                DeskMetricTile(label: "当前重排", value: Self.bytes(model.reorderBytes), detail: "正在等待有序数据")
-                DeskMetricTile(label: "重排峰值", value: Self.bytes(model.reorderPeak), detail: "会话峰值")
-                DeskMetricTile(label: "等待确认", value: Self.bytes(model.pendingBytes), detail: "发送队列")
-                DeskMetricTile(label: "重传", value: String(model.retransmits), detail: "累计")
-            }
-            resourcePanels(model.resources, streamExpanded: $model.localStreamResourceExpanded, windowExpanded: $model.localWindowResourceExpanded)
-            pathSection("线路", model.tcpPaths, hideEndpoint: model.provisioned)
-        }
-    }
-
-    private func schedulerSummary(configured: String, effective: String, switches: UInt64, reason: String) -> some View {
-        HStack(spacing: 8) {
-            Text("配置 \(Model.schedulerTitle(configured))").font(.system(size: 11, weight: .semibold))
-            Image(systemName: "arrow.right").font(.system(size: 9)).foregroundColor(.secondary)
-            Text("当前 \(Model.schedulerTitle(effective))").font(.system(size: 11, weight: .semibold)).foregroundColor(.indigo)
-            Text("· 切换 \(switches) 次").font(.system(size: 10)).foregroundColor(.secondary)
+    private func settingRow<Control: View>(_ label: String, note: String? = nil, @ViewBuilder _ control: () -> Control) -> some View {
+        HStack(spacing: 10) {
+            Text(label)
             Spacer()
-            if !reason.isEmpty { Text(reason).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1) }
+            if let note { Text(note).font(.system(size: 12)).foregroundColor(.secondary).lineLimit(1) }
+            control()
         }
-        .padding(10).background(Color.indigo.opacity(0.06)).clipShape(RoundedRectangle(cornerRadius: 10))
-        .accessibilityIdentifier("scheduler-status")
+        .frame(minHeight: 36)
     }
 
-    private func pathOverview(_ paths: [PathMetric]) -> some View {
-        let online = paths.filter(\.connected).count
-        let learning = paths.filter { ($0.role ?? "").lowercased() == "learning" }.count
-        let degraded = paths.filter { ["probe", "backup"].contains(($0.role ?? "").lowercased()) }.count
-        let rtts = paths.filter { $0.connected && $0.rtt_ms > 0 }.map(\.rtt_ms)
-        let averageRTT = rtts.isEmpty ? "—" : String(format: "%.1f ms", rtts.reduce(0, +) / Double(rtts.count))
-        return HStack(spacing: 9) {
-            DeskMetricTile(label: "在线路径", value: "\(online) / \(paths.count)", detail: "Carrier 状态")
-            DeskMetricTile(label: "Learning", value: String(learning), detail: "正在收集样本")
-            DeskMetricTile(label: "保护 / 探测", value: String(degraded), detail: "Probe + Backup")
-            DeskMetricTile(label: "平均 RTT", value: averageRTT, detail: "在线路径")
-        }
-    }
-
-    @ViewBuilder private func resourcePanels(_ resource: ResourceMetric?, streamExpanded: Binding<Bool>, windowExpanded: Binding<Bool>) -> some View {
-        VStack(spacing: 8) {
-            DisclosureGroup(isExpanded: streamExpanded) {
-                if let resource { VStack(alignment: .leading, spacing: 5) { Text("活跃 Stream \(resource.active_streams) · Closing \(resource.closing_streams ?? 0) · 本地连接 \(resource.local_connections ?? 0)"); Text("Opening \(resource.lifecycle_opening ?? 0) · 双向开放 \(resource.lifecycle_open_bidirectional ?? 0) · 半关闭 \(resource.lifecycle_half_closed ?? 0)").foregroundColor(.secondary); Text("空闲 DATA >30s / >1m / >5m：\(resource.data_idle_over_30s ?? 0) / \(resource.data_idle_over_1m ?? 0) / \(resource.data_idle_over_5m ?? 0)").foregroundColor(.secondary) }.font(.system(size: 10, design: .monospaced)).padding(.top, 8) } else { Text("暂无 Stream / 生命周期资源数据").font(.system(size: 10)).foregroundColor(.secondary).padding(.top, 7) }
-            } label: { HStack { Label("Stream / 生命周期", systemImage: "arrow.triangle.branch"); Spacer(); Text(resource.map { "活跃 \($0.active_streams)" } ?? "等待数据").font(.system(size: 10)).foregroundColor(.secondary) } }.padding(11).background(Color.black.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 10)).accessibilityIdentifier("stream-resource-disclosure")
-            DisclosureGroup(isExpanded: windowExpanded) {
-                if let resource { VStack(alignment: .leading, spacing: 5) { Text("待确认帧 \(resource.pending_frames)/\(resource.pending_frame_limit)"); Text("接收未消费 \(Self.bytes(resource.receive_credit_bytes))/\(Self.bytes(resource.receive_credit_limit_bytes)) · 实际分页 \(Self.bytes(resource.receive_allocated_bytes))/\(Self.bytes(resource.receive_allocated_limit_bytes))").foregroundColor(.secondary); Text("DATA 队列 \(resource.data_pending_frames ?? 0) · 控制队列 \(resource.control_pending_frames ?? 0) · 窗口等待 \(resource.window_blocked_writers ?? 0)").foregroundColor(.secondary); Text("待调度 \(Self.bytes(resource.ready_data_bytes ?? 0)) · 软目标 \(Self.bytes(resource.queue_admission_limit_bytes ?? 0)) · 排队等待 \(resource.queue_admission_waiters ?? 0)").foregroundColor(.secondary) }.font(.system(size: 10, design: .monospaced)).padding(.top, 8) } else { Text("暂无 Window / Credit 资源数据").font(.system(size: 10)).foregroundColor(.secondary).padding(.top, 7) }
-            } label: { HStack { Label("Window / Credit", systemImage: "rectangle.split.3x1"); Spacer(); Text(resource.map { "待确认 \($0.pending_frames)" } ?? "等待数据").font(.system(size: 10)).foregroundColor(.secondary) } }.padding(11).background(Color.black.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 10)).accessibilityIdentifier("window-resource-disclosure")
-        }
-    }
-
-    private var logPage: some View {
-        DeskCard {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack { VStack(alignment: .leading, spacing: 3) { Text("引擎事件").font(.system(size: 15, weight: .semibold)); Text("保留最近的连接、认证、重连和资源事件").font(.system(size: 10)).foregroundColor(.secondary) }; Spacer(); Button { copy(model.logs.joined(separator: "\n")) } label: { Label("复制日志", systemImage: "doc.on.doc") }.buttonStyle(.bordered) }
-                ScrollView { Text(model.logs.isEmpty ? "暂无日志。启动转发后，状态事件会显示在这里。" : model.logs.joined(separator: "\n")).font(.system(size: 11, design: .monospaced)).foregroundColor(model.logs.isEmpty ? .secondary : .primary).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .topLeading).padding(10) }.frame(minHeight: 360, maxHeight: .infinity).background(Color.black.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 10))
-            }
-        }
+    private func settingToggle(_ label: String, note: String? = nil, _ value: Bool, _ set: @escaping (Bool) -> Void) -> some View {
+        settingRow(label, note: note) { Toggle(label, isOn: Binding(get: { value }, set: set)).labelsHidden().toggleStyle(.switch).controlSize(.small) }
     }
 
     private var settingsPage: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            DeskCard {
-                VStack(alignment: .leading, spacing: 12) {
-                    HStack { VStack(alignment: .leading, spacing: 3) { Text("远程管理").font(.system(size: 15, weight: .semibold)); Text("设备只通过 HTTPS long polling 主动连接，不提供远程 Shell").font(.system(size: 10)).foregroundColor(.secondary) }; Spacer(); Toggle("", isOn: Binding(get: { model.remoteManagementEnabled }, set: { model.setRemoteManagementEnabled($0) })).toggleStyle(.switch) }
-                    Text("默认关闭；控制服务器地址和配对必须在这台 Mac 本地完成。").font(.system(size: 10)).foregroundColor(.secondary)
-                    TextField("控制服务器 HTTPS 根地址", text: $model.remoteControlServer).textFieldStyle(.roundedBorder).disabled(!model.remoteManagementEnabled)
-                    HStack { Button("保存服务器") { model.saveRemoteControlServer() }.disabled(!model.remoteManagementEnabled); Text(model.remoteControlStatus).font(.system(size: 10)).foregroundColor(model.remoteControlConnected ? .green : .secondary) }
-                    if model.remoteDeviceID.isEmpty { HStack { TextField("一次性配对码", text: $model.remotePairingCode).textFieldStyle(.roundedBorder); Button("配对并启用") { model.pairRemoteManagement() }.buttonStyle(.borderedProminent).disabled(!model.remoteManagementEnabled) } } else { HStack { Label("设备 ID \(model.remoteDeviceID.prefix(12))…", systemImage: "checkmark.shield").font(.system(size: 10)).foregroundColor(.secondary); Spacer(); Button("解除配对…") { model.unpairRemoteManagement() }.buttonStyle(.bordered).tint(.red) } }
+        let typed = !(model.tunnelURLInput + model.landingURLInput).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        return VStack(alignment: .leading, spacing: 0) {
+            title("配置同步").padding(.bottom, 10)
+            VStack(spacing: 10) {
+                urlField("隧道同步地址", $model.tunnelURLInput)
+                urlField("落地同步地址", $model.landingURLInput)
+            }
+            HStack(spacing: 8) {
+                Text(model.provisioningStatus + (model.lastSync.map { " " + $0.formatted(date: .omitted, time: .shortened) } ?? ""))
+                    .foregroundColor(model.syncFailed ? .orange : .secondary).lineLimit(1)
+                Spacer()
+                if model.config != nil || model.provisioned { Button("清除") { model.clearConfiguration() }.disabled(model.running || model.busy) }
+                Button("导入文件") { model.importTunnel() }
+                if typed { Button("保存并同步") { model.saveProvisioningURLs() }.buttonStyle(.borderedProminent) }
+                else { Button("立即同步") { model.syncProvisioning() }.disabled(!model.provisioned) }
+            }
+            .disabled(model.provisioningSyncing).padding(.top, 12)
+            Divider().padding(.vertical, 16)
+            settingToggle("后台常驻", note: model.backgroundResident ? model.backgroundResidentStatus : nil, model.backgroundResident) { model.setBackgroundResident($0) }
+            settingToggle("远程管理", note: model.remoteManagementEnabled ? model.remoteControlStatus : nil, model.remoteManagementEnabled) { model.setRemoteManagementEnabled($0) }
+            if model.remoteManagementEnabled { remoteSettings.padding(.vertical, 6) }
+            Divider().padding(.vertical, 16)
+            settingToggle("自动检查更新", note: updater.status, updater.automaticChecks) { updater.setAutomaticChecks($0) }
+            settingRow("版本 \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—")") { Button("检查更新") { updater.checkForUpdates() } }
+            settingRow("运行环境诊断", note: model.status.contains("环境") ? model.status : nil) { Button("检查") { model.launch("doctor") }.disabled(model.running || model.busy) }
+        }
+    }
+
+    private var remoteSettings: some View {
+        VStack(spacing: 8) {
+            HStack {
+                TextField("控制服务器", text: $model.remoteControlServer, prompt: Text("控制服务器 HTTPS 地址")).labelsHidden().textFieldStyle(.roundedBorder)
+                Button("保存") { model.saveRemoteControlServer() }
+            }
+            HStack {
+                if model.remoteDeviceID.isEmpty {
+                    TextField("配对码", text: $model.remotePairingCode, prompt: Text("一次性配对码")).labelsHidden().textFieldStyle(.roundedBorder)
+                    Button("配对") { model.pairRemoteManagement() }
+                } else {
+                    Text("设备 \(String(model.remoteDeviceID.prefix(12)))").foregroundColor(.secondary)
+                    Spacer()
+                    Button("解除配对…") { model.unpairRemoteManagement() }
                 }
             }
-            DeskCard {
-                HStack { VStack(alignment: .leading, spacing: 4) { Text("后台常驻").font(.system(size: 15, weight: .semibold)); Text("登录、唤醒、网络恢复或引擎异常后自动重建转发").font(.system(size: 10)).foregroundColor(.secondary) }; Spacer(); Toggle("", isOn: Binding(get: { model.backgroundResident }, set: { model.setBackgroundResident($0) })).toggleStyle(.switch) }
-                Text(model.backgroundResidentStatus).font(.system(size: 10)).foregroundColor(.secondary).padding(.top, 8)
-            }
-            DeskCard {
-                HStack { VStack(alignment: .leading, spacing: 4) { Text("应用更新").font(.system(size: 15, weight: .semibold)); Text("仅使用内置 EdDSA 签名更新通道").font(.system(size: 10)).foregroundColor(.secondary) }; Spacer(); Button("检查更新") { updater.checkForUpdates() }.buttonStyle(.bordered) }
-                HStack { Toggle("自动检查", isOn: Binding(get: { updater.automaticChecks }, set: { updater.setAutomaticChecks($0) })).toggleStyle(.switch); Spacer(); Text(updater.status).font(.system(size: 10)).foregroundColor(.secondary) }
-                Divider()
-                HStack { VStack(alignment: .leading, spacing: 3) { Text("运行环境诊断").font(.system(size: 13, weight: .semibold)); Text("检查引擎、文件描述符和本地运行条件").font(.system(size: 10)).foregroundColor(.secondary) }; Spacer(); Button("检查环境") { model.launch("doctor") }.buttonStyle(.bordered).disabled(model.running || model.busy) }
-            }
         }
-    }
-
-    private func pathSection(_ title: String, _ paths: [PathMetric], hideEndpoint: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text(title).font(.system(size: 13, weight: .semibold))
-            if paths.isEmpty { Text("尚无路径数据；启动后自动更新").font(.system(size: 11)).foregroundColor(.secondary) }
-            ForEach(paths) { path in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Circle().fill(path.connected ? Color.green : Color.gray).frame(width: 7, height: 7)
-                        Text(hideEndpoint ? "路径 \(path.id)" : "\(path.id) · \(path.address)").font(.system(size: 11, design: .monospaced))
-                        if let role = path.role, !role.isEmpty {
-                            Text(Self.pathRoleTitle(role)).font(.system(size: 9, weight: .bold)).foregroundColor(Self.pathRoleColor(role))
-                                .padding(.horizontal, 6).padding(.vertical, 3).background(Self.pathRoleColor(role).opacity(0.11)).clipShape(Capsule())
-                        }
-                        Spacer()
-                        Text(path.connected ? "在线" : "重连中").font(.system(size: 10)).foregroundColor(.secondary)
-                    }
-                    Text(String(format: "RTT %.1f ms · Goodput %.2f MiB/s · 队列 %@ · 在途 %@ · 错误 %llu", path.rtt_ms, path.goodput_bps / 1048576, Self.bytes(path.queue_bytes), Self.bytes(path.outstanding_bytes), path.errors)).font(.system(size: 10, design: .monospaced)).foregroundColor(.secondary)
-                    HStack(spacing: 12) {
-                        if let delivery = path.measured_delivery_bps, delivery > 0 { Label(String(format: "测得 %.2f Mbps", delivery * 8 / 1_000_000), systemImage: "speedometer") }
-                        if let samples = path.delivery_samples { Label("样本 \(samples)", systemImage: "chart.bar") }
-                        if let attempts = path.dial_attempts { Label("拨号 \(attempts)", systemImage: "arrow.triangle.2.circlepath") }
-                        if let budget = path.budget_bytes, budget > 0 { Label("预算 \(Self.bytes(budget))", systemImage: "gauge.with.dots.needle.33percent") }
-                    }.font(.system(size: 9)).foregroundColor(.secondary)
-                    if let reason = path.role_reason, !reason.isEmpty { Text(reason).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1) }
-                    if let error = path.last_error, !error.isEmpty { Text(hideEndpoint ? "路径连接异常" : error).font(.system(size: 10)).foregroundColor(.secondary).lineLimit(1) }
-                }.padding(10).background(Color.black.opacity(0.035)).clipShape(RoundedRectangle(cornerRadius: 10))
-            }
-        }
-    }
-
-    private static func pathRoleTitle(_ role: String) -> String {
-        switch role.lowercased() { case "learning": return "LEARNING"; case "active": return "ACTIVE"; case "probe": return "PROBE"; case "backup": return "BACKUP"; default: return role.uppercased() }
-    }
-
-    private static func pathRoleColor(_ role: String) -> Color {
-        switch role.lowercased() { case "learning": return .indigo; case "active": return .green; case "probe": return .orange; case "backup": return .secondary; default: return .secondary }
     }
 
     private func copy(_ value: String) { let pasteboard = NSPasteboard.general; pasteboard.clearContents(); pasteboard.setString(value, forType: .string) }
-    private static func bytes(_ count: Int64) -> String { ByteCountFormatter.string(fromByteCount: count, countStyle: .binary) }
-    private static func bytes(_ count: Int) -> String { ByteCountFormatter.string(fromByteCount: Int64(count), countStyle: .binary) }
 }
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
@@ -1042,7 +1270,7 @@ struct StatusMenu: View {
 @main struct MPTCPDesktop: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
     var body: some Scene {
-        Window("MPTCP Desk", id: "main") {DesktopView()}.windowResizability(.contentMinSize)
+        Window("MPTCP Desk", id: "main") {DesktopView()}.windowStyle(.hiddenTitleBar).defaultSize(width: 860, height: 720).windowResizability(.contentMinSize)
             .commands {
                 CommandGroup(replacing:.newItem) {}
                 CommandGroup(replacing:.appInfo) {

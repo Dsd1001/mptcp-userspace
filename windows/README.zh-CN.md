@@ -29,10 +29,10 @@ MPTCP Desk for Windows
 - TCP、UDP；
 - 1–8 Relay；
 - 共享隧道，每个落地一个本地端口，可单独停用；
+- 本地落地：在本机添加，填写本地端口、目标地址和目标端口；
 - Provision 的隧道同步地址和落地同步地址，或导入配置文件，运行中每分钟检查更新；
 - Last Known Good；
-- 路径 RTT/Goodput/queue/outstanding/role 诊断；
-- Stream/Window/Credit 资源诊断；
+- 每条线路的延迟、速度、流量、重连次数和离线时间；
 - 后台常驻与异常恢复；
 - 系统托盘；
 - 远程设备管理；
@@ -40,7 +40,7 @@ MPTCP Desk for Windows
 
 ## Windows 特有实现
 
-- GUI：Wails v2 + WebView2，保持接近 macOS Desk 的卡片式布局；
+- GUI：Wails v2 + WebView2，布局与 macOS Desk 一致；
 - Engine：独立 `mptcp-engine.exe` 子进程，继续使用共享 Go MPX Engine；
 - Secret：Transport Key、Provisioning URL、LKG、Device Credential 使用 Windows DPAPI 加密后再落盘；
 - 后台常驻：当前用户 `HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run`；

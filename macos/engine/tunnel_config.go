@@ -28,6 +28,9 @@ type TunnelConfig struct {
 	Name          string   `json:"name,omitempty"`
 	Tunnel        Tunnel   `json:"tunnel"`
 	Landings      Landings `json:"landings"`
+	// Local holds the landings added on this device. The remote ones win
+	// where both want the same port.
+	Local []Entry `json:"local,omitempty"`
 }
 
 type Tunnel struct {
@@ -48,20 +51,30 @@ func (c Tunnel) same(o Tunnel) bool {
 	return reflect.DeepEqual(c, o)
 }
 
-// Entry is one local port. Route is the name the Landing knows; the address
-// behind it is configured only there.
+// Entry is one local port, for TCP and UDP. Route is the name the Landing knows;
+// the address behind it is configured only there. A local entry instead carries
+// its Address, which the Landing resolves and connects to.
 type Entry struct {
 	Route      string `json:"route"`
 	Name       string `json:"name,omitempty"`
 	ListenPort int    `json:"listen_port"`
-	UDP        bool   `json:"udp,omitempty"`
+	Address    string `json:"address,omitempty"`
+	UDP        bool   `json:"udp,omitempty"` // sent for the first 2.0 clients; UDP is always on
+}
+
+// target is what the Landing is asked for.
+func (e Entry) target() string {
+	if e.Address != "" {
+		return e.Address
+	}
+	return e.Route
 }
 
 func (e Entry) label() string {
 	if e.Name != "" {
 		return e.Name
 	}
-	return e.Route
+	return e.target()
 }
 
 func (e Entry) address() string { return net.JoinHostPort("127.0.0.1", strconv.Itoa(e.ListenPort)) }
@@ -143,11 +156,19 @@ func (c TunnelConfig) validate() error {
 	if _, err := c.Tunnel.capacities(); err != nil {
 		return err
 	}
-	if len(c.Landings.Entries) > maxEntries {
-		return fmt.Errorf("最多 %d 个本地入口", maxEntries)
+	if len(c.Landings.Entries) > maxEntries || len(c.Local) > maxEntries {
+		return fmt.Errorf("远端落地和本地落地各最多 %d 个", maxEntries)
 	}
-	routes, ports := map[string]bool{}, map[int]bool{}
-	for _, e := range c.Landings.Entries {
+	routes := map[string]bool{}
+	if err := validateEntries(c.Landings.Entries, false, relays, routes); err != nil {
+		return err
+	}
+	return validateEntries(c.Local, true, relays, routes)
+}
+
+func validateEntries(entries []Entry, local bool, relays, routes map[string]bool) error {
+	ports := map[int]bool{}
+	for _, e := range entries {
 		if !multipath.ValidRouteName(e.Route) || routes[e.Route] {
 			return fmt.Errorf("入口 %q 的目的地名称无效或重复（小写字母、数字、-、_，最长 %d）", e.Route, multipath.MaxRouteName)
 		}
@@ -160,9 +181,35 @@ func (c TunnelConfig) validate() error {
 		if relays[e.address()] {
 			return fmt.Errorf("Relay 不能指向本地入口 %s", e.address())
 		}
+		if !local && e.Address != "" {
+			return fmt.Errorf("远端落地 %s 不能自带目标地址", e.label())
+		}
+		if local {
+			if multipath.ValidCustomTarget(e.Address) != nil {
+				return fmt.Errorf("目标地址 %s 无效，需要 IP 或完整域名加端口", e.Address)
+			}
+		}
 		routes[e.Route], ports[e.ListenPort] = true, true
 	}
 	return nil
+}
+
+// entries lists what to open, and the local landings left out because a remote
+// landing uses their port.
+func (c TunnelConfig) entries() (open, blocked []Entry) {
+	ports := map[int]bool{}
+	for _, e := range c.Landings.Entries {
+		ports[e.ListenPort] = true
+		open = append(open, e)
+	}
+	for _, e := range c.Local {
+		if ports[e.ListenPort] {
+			blocked = append(blocked, e)
+		} else {
+			open = append(open, e)
+		}
+	}
+	return open, blocked
 }
 
 func (c TunnelConfig) selectEntries(names []string) (TunnelConfig, error) {
@@ -173,17 +220,19 @@ func (c TunnelConfig) selectEntries(names []string) (TunnelConfig, error) {
 	for _, n := range names {
 		want[n] = true
 	}
-	var out []Entry
-	for _, e := range c.Landings.Entries {
-		if want[e.Route] {
-			out = append(out, e)
-			delete(want, e.Route)
+	pick := func(entries []Entry) (out []Entry) {
+		for _, e := range entries {
+			if want[e.Route] {
+				out = append(out, e)
+				delete(want, e.Route)
+			}
 		}
+		return out
 	}
+	c.Landings.Entries, c.Local = pick(c.Landings.Entries), pick(c.Local)
 	for n := range want {
 		return c, fmt.Errorf("隧道没有入口 %q", n)
 	}
-	c.Landings.Entries = out
 	return c, nil
 }
 

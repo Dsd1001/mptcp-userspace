@@ -1,152 +1,146 @@
 let state = null;
 let toastTimer = null;
+let editing = '';
+let remoteOpen = false; // switched on here, but still without a server
 
 const $ = (id) => document.getElementById(id);
-const appApi = () => window.go?.main?.App;
 
 function call(name, ...args) {
-  const api = appApi();
+  const api = window.go?.main?.App;
   if (!api || typeof api[name] !== 'function') return Promise.reject(new Error('Windows 后端尚未就绪'));
   return api[name](...args);
 }
+function message(e) { return e?.message || String(e); }
 
-function showToast(message, error=false) {
+function showToast(text, error = false) {
   const el = $('toast');
-  el.textContent = message || (error ? '操作失败' : '已完成');
-  el.classList.remove('hidden', 'error');
-  if (error) el.classList.add('error');
+  el.textContent = text || (error ? '操作失败' : '已完成');
+  el.classList.toggle('error', error);
+  el.classList.remove('hidden');
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => el.classList.add('hidden'), 3600);
 }
 
-function formatBytes(value) {
-  let n = Number(value || 0);
-  const units = ['B','KiB','MiB','GiB','TiB'];
-  let i = 0;
-  while (Math.abs(n) >= 1024 && i < units.length-1) { n /= 1024; i++; }
-  return `${n.toFixed(i === 0 ? 0 : n >= 100 ? 0 : n >= 10 ? 1 : 2)} ${units[i]}`;
+function size(value) {
+  const n = Number(value || 0);
+  if (n < 999500) return `${Math.round(n / 1000)} KB`;
+  if (n < 999950000) return `${(n / 1e6).toFixed(1)} MB`;
+  return `${(n / 1e9).toFixed(2)} GB`;
 }
-function formatRate(bps) {
-  const mbps = Number(bps || 0) * 8 / 1_000_000;
-  return `${mbps.toFixed(mbps >= 100 ? 0 : mbps >= 10 ? 1 : 2)} Mbps`;
+function speed(value) {
+  const n = Number(value || 0);
+  return n < 99500 ? [String(Math.round(n / 1000)), 'KB/s'] : [(n / 1e6).toFixed(1), 'MB/s'];
 }
 function esc(text) {
   return String(text ?? '').replace(/[&<>'"]/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[ch]));
 }
-function schedulerLabel(mode) {
-  return ({auto:'Auto',aggregate:'Aggregate',protect:'Protect',weighted:'Weighted'})[mode] || mode || 'Auto';
+function since(stamp) {
+  const at = Date.parse(String(stamp || '').replace(/\.\d+/, ''));
+  if (Number.isNaN(at)) return '';
+  const minutes = Math.floor((Date.now() - at) / 60000);
+  if (minutes < 1) return '刚刚断开，';
+  return minutes < 60 ? `${minutes} 分钟前断开，` : `${Math.floor(minutes / 60)} 小时前断开，`;
 }
+const modes = {auto:'Auto', aggregate:'Aggregate', protect:'Protect', weighted:'Weighted'};
+const icons = {
+  copy: '<svg viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V6a2 2 0 0 1 2-2h8"/></svg>',
+  edit: '<svg viewBox="0 0 24 24"><path d="M4 20l1-4L16 5l3 3L8 19z"/></svg>',
+  remove: '<svg viewBox="0 0 24 24"><path d="M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13"/></svg>',
+};
+// Rewriting only what changed keeps focus and hover in place.
+function html(el, text) { if (el.dataset.html !== text) { el.dataset.html = text; el.innerHTML = text; } }
+
 async function refreshState() {
-  try { applyState(await call('GetState')); } catch (e) { showToast(String(e), true); }
+  try { applyState(await call('GetState')); } catch (e) { showToast(message(e), true); }
 }
 
 function applyState(next) {
   state = next;
-  $('versionBadge').textContent = `v${next.version || 'dev'}`;
-  $('statusText').textContent = next.status || (next.running ? '运行中' : '已停止');
-  const dot = $('statusDot');
-  dot.className = 'status-dot ' + (next.problem && !next.running ? 'error' : next.running ? 'running' : next.busy ? 'busy' : 'idle');
+  const tunnel = next.tunnel || {}, ev = next.event || {}, paths = (next.running && ev.path_stats) || [];
+  const active = next.running || next.busy;
+  $('statusText').textContent = next.running ? '运行中' : next.status || '已停止';
+  $('statusDot').className = 'dot big ' + (next.running ? 'green' : next.busy ? 'orange' : next.problem ? 'red' : '');
   $('problemText').textContent = next.problem || '';
   $('problemText').classList.toggle('hidden', !next.problem);
-
-  const tunnel = next.tunnel || {};
-  const ev = next.event || {};
-  const paths = ev.path_stats || [];
-  const active = next.running || next.busy;
-  $('tunnelLine').textContent = tunnel.loaded
-    ? `${tunnel.name || '隧道'} · ${tunnel.relay_count} 台 Relay · ${(tunnel.entries || []).length} 个落地`
-    : '还没有配置。请在下方填写同步地址。';
-  $('startStopBtn').textContent = active ? '停止转发' : '启动转发';
-  $('startStopBtn').classList.toggle('danger-ghost', active);
+  $('startStopBtn').textContent = active ? '停止' : '启动';
   $('startStopBtn').classList.toggle('primary', !active);
   $('startStopBtn').disabled = !active && !tunnel.configured;
-  $('syncBtn').disabled = !tunnel.display_tunnel_url;
-  $('connectionsValue').textContent = Number(ev.connections || 0).toLocaleString();
-  $('sentValue').textContent = formatBytes(ev.sent);
-  $('receivedValue').textContent = formatBytes(ev.received);
-  $('pathsValue').textContent = paths.length ? `${paths.filter(p => p.connected).length} / ${paths.length}` : '—';
-  renderEntries(tunnel, ev, next.running);
-  $('tunnelURLLabel').textContent = tunnel.display_tunnel_url || '尚未配置';
-  $('landingURLLabel').textContent = tunnel.display_landing_url || '尚未配置';
-  $('managedSummary').textContent = tunnel.loaded
-    ? `${tunnel.status} · 隧道版本 ${tunnel.tunnel_revision || '—'} · 落地版本 ${tunnel.landing_revision || '—'} · ${tunnel.fetched_at}`
-    : tunnel.status || '未配置';
-  $('clearBtn').disabled = active || !tunnel.configured;
-  $('schedulerStatus').textContent = `调度 ${schedulerLabel(ev.effective_scheduler_mode || tunnel.scheduler_mode)}`;
-  $('emptyPaths').classList.toggle('hidden', paths.length > 0);
-  $('pathGroups').innerHTML = paths.length ? `<div class="path-list">${paths.map(pathCard).join('')}</div>` : '';
-  renderResources(next);
-  renderLogs(next.logs || []);
-  renderSettings(next);
+  [$('downValue').textContent, $('downUnit').textContent] = speed(next.running && ev.down_rate);
+  [$('upValue').textContent, $('upUnit').textContent] = speed(next.running && ev.up_rate);
+
+  const up = paths.filter(p => p.connected).length;
+  document.querySelectorAll('.online').forEach(el => html(el, paths.length
+    ? `<i class="dot ${up === paths.length ? 'green' : up ? 'orange' : 'red'}"></i>${up}/${paths.length} 在线`
+    : `<span class="muted">${next.busy ? '连接中' : '未连接'}</span>`));
+  html($('tunnelLines'), paths.map(p => `<div><i class="dot ${p.connected ? 'green' : 'red'}"></i>线路 ${p.id}${p.connected ? `<span>${Math.round(p.rtt_ms)} ms</span>` : '<span class="red-text">离线</span>'}</div>`).join(''));
+
+  renderLandings(next, tunnel, ev);
+  renderLines(tunnel, ev, paths);
+  renderSettings(next, tunnel, active);
+  const log = (next.logs || []).join('\n') || '暂无日志';
+  if ($('logView').textContent !== log) $('logView').textContent = log;
+  $('copyLogsBtn').disabled = $('clearLogsBtn').disabled = !(next.logs || []).length;
 }
 
-function renderEntries(tunnel, ev, running) {
+function renderLandings(next, tunnel, ev) {
   const live = Object.fromEntries((ev.entries || []).map(e => [e.route, e]));
-  const entries = tunnel.entries || [];
-  if (!entries.length) { $('entryList').innerHTML = `<div class="empty-state">${tunnel.loaded ? '这条隧道还没有落地。' : '同步后显示落地列表。'}</div>`; return; }
-  $('entryList').innerHTML = entries.map(e => {
-    const s = running && e.enabled ? live[e.route] : null;
-    const usage = s ? `${s.connections} 个连接 · ↓ ${formatBytes(s.received)} · ↑ ${formatBytes(s.sent)}` : e.enabled ? (running ? '正在打开…' : '未运行') : '已停用';
-    return `<div class="managed-profile">
-      <input type="checkbox" class="entry-enabled" data-route="${esc(e.route)}" aria-label="启用 ${esc(e.name)}" ${e.enabled ? 'checked' : ''}>
-      <div class="managed-profile-main"><div class="managed-profile-title">${esc(e.name)}</div>
-        <div class="managed-profile-meta">127.0.0.1:${e.listen_port} · TCP${e.udp ? ' / UDP' : ''} · ${esc(usage)}</div>
-        ${s?.last_error ? `<div class="path-reason" title="${esc(s.last_error)}">最近错误：${esc(s.last_error)}</div>` : ''}</div>
-      <button class="button secondary compact entry-copy" data-address="127.0.0.1:${e.listen_port}">复制</button></div>`;
-  }).join('');
+  const table = (entries) => `<table><colgroup><col style="width:44px"><col><col style="width:90px"><col style="width:66px"><col style="width:96px"><col style="width:88px"></colgroup>
+    <thead><tr><th></th><th>名称</th><th>本地端口</th><th>连接</th><th>已用流量</th><th></th></tr></thead><tbody>${entries.map(row).join('')}</tbody></table>`;
+  const row = (e) => {
+    const s = next.running && e.enabled ? live[e.route] : null;
+    const trouble = e.conflict ? '端口冲突，请改用其它本地端口' : s?.last_error;
+    const at = `data-route="${esc(e.route)}"`;
+    return `<tr class="${e.enabled ? '' : 'off'}"><td><input type="checkbox" class="switch" ${at} aria-label="启用 ${esc(e.name)}" ${e.enabled ? 'checked' : ''}></td>
+      <td><strong>${esc(e.name)}</strong>${e.address && e.address !== e.name ? `<small>${esc(e.address)}</small>` : ''}${trouble ? `<small class="warn" title="${esc(trouble)}">${esc(trouble)}</small>` : ''}</td>
+      <td>${e.listen_port}</td><td>${s ? s.connections + (s.udp_flows || 0) : '—'}</td><td>${s ? size(s.sent + s.received) : '—'}</td>
+      <td class="end">${e.address ? `<button class="icon" data-act="edit" ${at} title="编辑" aria-label="编辑">${icons.edit}</button><button class="icon" data-act="remove" ${at} title="删除" aria-label="删除">${icons.remove}</button>` : ''}<button class="icon" data-act="copy" data-address="127.0.0.1:${e.listen_port}" title="复制 127.0.0.1:${e.listen_port}" aria-label="复制地址">${icons.copy}</button></td></tr>`;
+  };
+  const remote = tunnel.entries || [], local = tunnel.local || [];
+  $('syncNote').textContent = tunnel.sync_failed ? tunnel.status : tunnel.loaded ? `已同步 ${String(tunnel.fetched_at).slice(11, 16)}` : '';
+  if (tunnel.loaded && !tunnel.display_tunnel_url) $('syncNote').textContent = tunnel.status;
+  $('syncNote').classList.toggle('warn', !!tunnel.sync_failed);
+  html($('remoteList'), remote.length ? table(remote) : tunnel.loaded ? '<div class="empty">还没有远端落地</div>'
+    : tunnel.configured ? '<div class="empty">还没有同步到配置</div>' : '<div class="empty">还没有配置 <button class="link" data-act="settings">去设置</button></div>');
+  $('addLocal').disabled = !tunnel.loaded;
+  html($('localList'), local.length ? table(local) : $('localForm').classList.contains('hidden') ? '<div class="empty">还没有本地落地</div>' : '');
 }
 
-function pathCard(p) {
-  const role = String(p.role || '').toLowerCase();
-  const roleClass = role === 'active' ? 'active' : role === 'probe' ? 'probe' : role === 'learning' ? 'learning' : 'neutral';
-  return `<div class="path-card">
-    <div class="path-header">
-      <span class="path-dot ${p.connected?'online':''}"></span>
-      <span class="path-name">${esc(p.id)} · ${esc(p.address || 'Carrier')}</span>
-      ${role?`<span class="badge ${roleClass}">${esc(role.toUpperCase())}</span>`:''}
-      <span class="path-spacer"></span><span class="path-state">${p.connected?'在线':'重连中'}</span>
-    </div>
-    <div class="path-metrics">RTT ${Number(p.rtt_ms||0).toFixed(1)} ms · Goodput ${formatRate(p.goodput_bps||0)} · 队列 ${formatBytes(p.queue_bytes)} · 在途 ${formatBytes(p.outstanding_bytes)} · 错误 ${Number(p.errors||0)}</div>
-    <div class="path-extra">
-      ${p.measured_delivery_bps?`<span>测得 ${formatRate(p.measured_delivery_bps)}</span>`:''}
-      ${p.delivery_samples?`<span>样本 ${p.delivery_samples}</span>`:''}
-      ${p.dial_attempts?`<span>拨号 ${p.dial_attempts}</span>`:''}
-      ${p.budget_bytes?`<span>预算 ${formatBytes(p.budget_bytes)}</span>`:''}
-    </div>
-    ${(p.role_reason||p.last_error)?`<div class="path-reason">${esc(p.role_reason || p.last_error)}</div>`:''}
-  </div>`;
+function renderLines(tunnel, ev, paths) {
+  $('lineDetails').classList.toggle('hidden', !paths.length);
+  if (!paths.length) { html($('lineList'), '<div class="empty">启动后显示每条线路</div>'); return; }
+  html($('lineList'), `<table><colgroup><col style="width:92px"><col style="width:72px"><col><col style="width:90px"><col style="width:90px"><col style="width:44px"></colgroup>
+    <thead><tr><th>线路</th><th>延迟</th><th>下载</th><th>上传</th><th>已用流量</th><th class="end">重连</th></tr></thead><tbody>${paths.map(p => {
+    const limit = (tunnel.line_limits || [])[p.id - 1];
+    const down = p.connected
+      ? `<div class="usage"><span>${speed(p.down_rate).join(' ')}</span>${limit ? `<div><i style="width:${Math.min(100, p.down_rate / limit * 100).toFixed(1)}%"></i></div>` : ''}</div>`
+      : `<span class="red-text">${since(p.disconnected_at)}正在重连</span>`;
+    return `<tr><td><span class="line-name"><i class="dot ${p.connected ? 'green' : 'red'}"></i>线路 ${p.id}</span></td><td>${p.connected ? `${Math.round(p.rtt_ms)} ms` : '<span class="red-text">离线</span>'}</td>
+      <td>${down}</td><td>${p.connected ? speed(p.up_rate).join(' ') : '—'}</td><td>${size(p.sent + p.received)}</td><td class="end">${Math.max(0, (p.carrier_connections || 1) - 1)}</td></tr>`;
+  }).join('')}</tbody></table>`);
+  const mode = ev.effective_scheduler_mode || tunnel.scheduler_mode;
+  html($('detailGrid'), [['调度模式', modes[mode] || mode || '—'], ['当前连接', ev.connections || 0], ['重传', ev.retransmits || 0], ['等待确认', size(ev.pending_bytes)],
+    ['发送队列', size(paths.reduce((n, p) => n + p.queue_bytes, 0))], ['重排缓存', size(ev.reorder_bytes)], ['重排峰值', size(ev.reorder_peak)], ['窗口等待', ev.window_waits || 0]]
+    .map(([k, v]) => `<div><span>${k}</span>${esc(v)}</div>`).join(''));
 }
 
-function renderResources(s) {
-  const r = s.event?.resources || null;
-  const streamItems = r ? [
-    ['Active Streams', r.active_streams], ['Closing Streams', r.closing_streams], ['Local Connections', r.local_connections],
-    ['Opening', r.lifecycle_opening], ['Open Bidirectional', r.lifecycle_open_bidirectional], ['Half Closed', r.lifecycle_half_closed],
-    ['Idle > 30s', r.data_idle_over_30s], ['Idle > 5m', r.data_idle_over_5m]
-  ] : [];
-  const windowItems = r ? [
-    ['Pending Frames', `${r.pending_frames||0} / ${r.pending_frame_limit||0}`],
-    ['DATA Pending', r.data_pending_frames], ['Control Pending', r.control_pending_frames], ['Window Waiters', r.window_blocked_writers],
-    ['Receive Credit', `${formatBytes(r.receive_credit_bytes)} / ${formatBytes(r.receive_credit_limit_bytes)}`],
-    ['Receive Allocated', `${formatBytes(r.receive_allocated_bytes)} / ${formatBytes(r.receive_allocated_limit_bytes)}`]
-  ] : [];
-  $('streamResources').innerHTML = resourceHTML(streamItems);
-  $('windowResources').innerHTML = resourceHTML(windowItems);
-}
-function resourceHTML(items) {
-  if (!items.length) return '<div class="inline-note">运行后显示资源状态</div>';
-  return items.map(([k,v])=>`<div class="resource-item"><span>${esc(k)}</span><strong>${esc(v ?? 0)}</strong></div>`).join('');
-}
-
-function renderLogs(logs) { $('logView').textContent = logs.length ? logs.join('\n') : '尚无日志'; $('logView').scrollTop = $('logView').scrollHeight; }
-
-function renderSettings(s) {
-  const settings = s.settings || {};
+function renderSettings(s, tunnel, active) {
+  const settings = s.settings || {}, remote = s.remote || {};
+  for (const [id, saved] of [['tunnelURL', tunnel.display_tunnel_url], ['landingURL', tunnel.display_landing_url]]) $(id).placeholder = saved ? '已保存，粘贴新地址可更换' : '粘贴完整地址';
+  $('syncStatus').textContent = `${tunnel.status || '未配置'}${tunnel.loaded ? ' ' + String(tunnel.fetched_at).slice(11, 16) : ''}`;
+  $('syncStatus').classList.toggle('warn', !!tunnel.sync_failed);
+  $('syncBtn').disabled = !tunnel.display_tunnel_url;
+  $('clearBtn').disabled = active || !tunnel.configured;
   $('backgroundResident').checked = !!settings.background_resident;
   $('automaticUpdates').checked = !!settings.automatic_updates;
-  $('remoteEnabled').checked = !!s.remote?.enabled;
-  if (document.activeElement !== $('remoteServer')) $('remoteServer').value = s.remote?.server || settings.remote_server || '';
-  $('remoteStatus').textContent = `${s.remote?.status || '关闭'}${s.remote?.device_id ? ' · '+s.remote.device_id : ''}`;
+  if (remote.enabled) remoteOpen = false;
+  $('remoteEnabled').checked = !!remote.enabled || remoteOpen;
+  $('remotePanel').classList.toggle('hidden', !remote.enabled && !remoteOpen);
+  if (document.activeElement !== $('remoteServer')) $('remoteServer').value = remote.server || settings.remote_server || '';
+  $('remoteStatus').textContent = remote.enabled ? remote.status || '' : '';
+  $('pairCode').classList.toggle('hidden', !!remote.device_id);
+  $('pairRemoteBtn').classList.toggle('hidden', !!remote.device_id);
+  $('unpairRemoteBtn').classList.toggle('hidden', !remote.device_id);
+  $('versionText').textContent = s.version || '—';
   $('updateStatus').textContent = s.update?.status || '';
   $('installUpdateBtn').classList.toggle('hidden', !s.update?.available);
   $('installUpdateBtn').textContent = s.update?.version ? `安装 ${s.update.version}` : '安装更新';
@@ -154,37 +148,93 @@ function renderSettings(s) {
 
 async function runAction(promise, ok) {
   try { const result = await promise; if (ok) showToast(ok); await refreshState(); return result; }
-  catch (e) { showToast(String(e), true); await refreshState(); throw e; }
+  catch (e) { showToast(message(e), true); await refreshState(); throw e; }
+}
+// An action whose error has already been shown.
+const act = (promise, ok) => runAction(promise, ok).catch(() => {});
+
+function showPage(name) {
+  document.querySelectorAll('.page').forEach(p => p.classList.toggle('hidden', p.id !== name));
+  document.querySelectorAll('.nav').forEach(b => { b.classList.toggle('on', b.dataset.page === name); if (b.dataset.page === name) b.setAttribute('aria-current', 'page'); else b.removeAttribute('aria-current'); });
 }
 
+function openForm(entry) {
+  const used = [...(state.tunnel.entries || []), ...(state.tunnel.local || [])].map(e => e.listen_port);
+  let port = 1081; while (used.includes(port)) port++;
+  const cut = entry ? entry.address.lastIndexOf(':') : 0;
+  editing = entry?.route || '';
+  $('localName').value = entry && entry.name !== entry.address ? entry.name : '';
+  $('localPort').value = entry?.listen_port || port;
+  $('localHost').value = entry ? entry.address.slice(0, cut).replace(/[[\]]/g, '') : '';
+  $('localTarget').value = entry ? entry.address.slice(cut + 1) : '';
+  $('saveLocal').textContent = entry ? '保存' : '添加';
+  $('localProblem').classList.add('hidden');
+  $('localForm').classList.remove('hidden');
+  $('addLocal').classList.add('hidden');
+  $(entry ? 'localName' : 'localHost').focus();
+  applyState(state);
+}
+function closeForm() { $('localForm').classList.add('hidden'); $('addLocal').classList.remove('hidden'); applyState(state); }
+
 function bind() {
-  $('startStopBtn').addEventListener('click', async () => { try { if (state?.running || state?.busy) await runAction(call('Stop'), '已停止'); else await runAction(call('Start'), '正在启动'); } catch {} });
-  $('doctorBtn').addEventListener('click', async()=>{ try { const m=await call('Doctor'); showToast(m||'环境正常'); } catch(e){showToast(String(e),true);} });
+  document.querySelectorAll('.nav').forEach(b => b.addEventListener('click', () => showPage(b.dataset.page)));
+  $('startStopBtn').addEventListener('click', () => act(state?.running || state?.busy ? call('Stop') : call('Start')));
 
-  $('syncBtn').addEventListener('click',async()=>{try{await runAction(call('SyncProvisioning'),'配置已同步');}catch{}});
-  $('saveProvisioningBtn').addEventListener('click',async()=>{const t=$('tunnelURL').value.trim(),l=$('landingURL').value.trim();if(!t&&!l){showToast('请先粘贴同步地址',true);return;}try{await call('SetProvisioningURLs',t,l);$('tunnelURL').value='';$('landingURL').value='';await runAction(call('SyncProvisioning'),'配置已同步');}catch(e){showToast(String(e),true);}});
-  $('importBtn').addEventListener('click',()=>$('importFile').click());
-  $('importFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;try{await runAction(call('ImportTunnel',await file.text()),'配置文件已导入');}catch{}});
-  $('clearBtn').addEventListener('click',async()=>{try{await runAction(call('ClearTunnel'),'配置已清除');}catch{}});
-  $('entryList').addEventListener('change',async e=>{if(e.target.matches('.entry-enabled'))try{await runAction(call('SetLandingEnabled',e.target.dataset.route,e.target.checked));}catch{}});
-  $('entryList').addEventListener('click',e=>{const b=e.target.closest('.entry-copy');if(b)navigator.clipboard.writeText(b.dataset.address).then(()=>showToast('已复制 '+b.dataset.address));});
+  $('home').addEventListener('change', e => { if (e.target.matches('.switch')) act(call('SetLandingEnabled', e.target.dataset.route, e.target.checked)); });
+  $('home').addEventListener('click', e => {
+    const b = e.target.closest('[data-act]');
+    if (!b) return;
+    const entry = (state.tunnel.local || []).find(x => x.route === b.dataset.route);
+    if (b.dataset.act === 'copy') navigator.clipboard.writeText(b.dataset.address).then(() => showToast('已复制 ' + b.dataset.address));
+    else if (b.dataset.act === 'settings') showPage('settings');
+    else if (entry && b.dataset.act === 'edit') openForm(entry);
+    else if (entry && b.dataset.act === 'remove') { if (editing === entry.route) closeForm(); act(call('RemoveLocalLanding', entry.route), '已删除 ' + entry.name); }
+  });
+  $('addLocal').addEventListener('click', () => openForm(null));
+  $('cancelLocal').addEventListener('click', closeForm);
+  $('localForm').addEventListener('submit', async e => {
+    e.preventDefault();
+    $('saveLocal').disabled = true;
+    try {
+      await call('SaveLocalLanding', editing, $('localName').value, Number($('localPort').value), $('localHost').value, Number($('localTarget').value));
+      await refreshState(); closeForm();
+    } catch (err) { $('localProblem').textContent = message(err); $('localProblem').classList.remove('hidden'); }
+    $('saveLocal').disabled = false;
+  });
 
-  $('backgroundResident').addEventListener('change',async e=>{try{await runAction(call('SetBackgroundResident',e.target.checked));}catch{}});
-  $('automaticUpdates').addEventListener('change',async e=>{try{await runAction(call('SetAutomaticUpdates',e.target.checked));}catch{}});
-  $('checkUpdatesBtn').addEventListener('click',async()=>{try{await runAction(call('CheckForUpdates',true));}catch{}});
-  $('installUpdateBtn').addEventListener('click',async()=>{try{await call('InstallUpdate');}catch(e){showToast(String(e),true);}});
+  const typed = () => { const any = !!($('tunnelURL').value.trim() || $('landingURL').value.trim()); $('saveProvisioningBtn').classList.toggle('hidden', !any); $('syncBtn').classList.toggle('hidden', any); };
+  $('tunnelURL').addEventListener('input', typed);
+  $('landingURL').addEventListener('input', typed);
+  $('syncBtn').addEventListener('click', () => act(call('SyncProvisioning'), '配置已同步'));
+  $('saveProvisioningBtn').addEventListener('click', async () => {
+    try { await call('SetProvisioningURLs', $('tunnelURL').value.trim(), $('landingURL').value.trim()); } catch (e) { showToast(message(e), true); return; }
+    $('tunnelURL').value = $('landingURL').value = ''; typed();
+    act(call('SyncProvisioning'), '配置已同步');
+  });
+  $('importBtn').addEventListener('click', () => $('importFile').click());
+  $('importFile').addEventListener('change', async e => { const file = e.target.files[0]; if (!file) return; const text = await file.text(); e.target.value = ''; act(call('ImportTunnel', text), '配置文件已导入'); });
+  $('clearBtn').addEventListener('click', () => act(call('ClearTunnel'), '配置已清除'));
 
-  $('saveRemoteBtn').addEventListener('click',async()=>{try{await runAction(call('SetRemoteManagement',$('remoteEnabled').checked,$('remoteServer').value),'远程管理设置已保存');}catch{}});
-  $('remoteEnabled').addEventListener('change',async e=>{try{await runAction(call('SetRemoteManagement',e.target.checked,$('remoteServer').value));}catch{}});
-  $('pairRemoteBtn').addEventListener('click',async()=>{try{await runAction(call('PairRemoteManagement',$('remoteServer').value,$('pairCode').value),'远程管理已配对');$('pairCode').value='';}catch{}});
-  $('unpairRemoteBtn').addEventListener('click',async()=>{try{await runAction(call('UnpairRemoteManagement'),'已解除远程管理配对');}catch{}});
+  $('backgroundResident').addEventListener('change', e => act(call('SetBackgroundResident', e.target.checked)));
+  $('automaticUpdates').addEventListener('change', e => act(call('SetAutomaticUpdates', e.target.checked)));
+  $('checkUpdatesBtn').addEventListener('click', () => act(call('CheckForUpdates', true)));
+  $('installUpdateBtn').addEventListener('click', () => call('InstallUpdate').catch(e => showToast(message(e), true)));
+  $('doctorBtn').addEventListener('click', () => call('Doctor').then(m => showToast(m || '环境正常'), e => showToast(message(e), true)));
 
-  $('copyLogsBtn').addEventListener('click',()=>navigator.clipboard.writeText($('logView').textContent).then(()=>showToast('日志已复制')));
-  $('clearLogsBtn').addEventListener('click',async()=>{await call('ClearLogs');await refreshState();});
+  $('saveRemoteBtn').addEventListener('click', () => act(call('SetRemoteManagement', $('remoteEnabled').checked, $('remoteServer').value), '远程管理设置已保存'));
+  $('remoteEnabled').addEventListener('change', e => {
+    remoteOpen = e.target.checked && !$('remoteServer').value.trim();
+    if (remoteOpen) { applyState(state); $('remoteServer').focus(); } else act(call('SetRemoteManagement', e.target.checked, $('remoteServer').value));
+  });
+  $('pairRemoteBtn').addEventListener('click', async () => { await act(call('PairRemoteManagement', $('remoteServer').value, $('pairCode').value), '远程管理已配对'); $('pairCode').value = ''; });
+  $('unpairRemoteBtn').addEventListener('click', () => act(call('UnpairRemoteManagement'), '已解除远程管理配对'));
+
+  $('copyLogsBtn').addEventListener('click', () => navigator.clipboard.writeText($('logView').textContent).then(() => showToast('日志已复制')));
+  $('clearLogsBtn').addEventListener('click', () => act(call('ClearLogs')));
 }
 
 window.addEventListener('DOMContentLoaded', async () => {
   bind();
-  if (window.runtime?.EventsOn) window.runtime.EventsOn('state', (s) => applyState(s));
+  if (window.runtime?.EventsOn) window.runtime.EventsOn('state', applyState);
   await refreshState();
 });

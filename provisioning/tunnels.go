@@ -39,8 +39,6 @@ type landing struct {
 	Route      string `json:"route"`
 	Name       string `json:"name"`
 	Address    string `json:"address"`
-	UDP        bool   `json:"udp"`
-	UDPAddress string `json:"udp_address,omitempty"`
 	ListenPort int    `json:"listen_port"`
 	Enabled    bool   `json:"enabled"`
 }
@@ -68,8 +66,6 @@ type tunnelInput struct {
 type landingInput struct {
 	Name       string `json:"name"`
 	Address    string `json:"address"`
-	UDP        bool   `json:"udp"`
-	UDPAddress string `json:"udp_address"`
 	ListenPort int    `json:"listen_port"`
 	Enabled    bool   `json:"enabled"`
 }
@@ -104,7 +100,7 @@ type clientEntry struct {
 	Route      string `json:"route"`
 	Name       string `json:"name"`
 	ListenPort int    `json:"listen_port"`
-	UDP        bool   `json:"udp,omitempty"`
+	UDP        bool   `json:"udp"` // always true; the first 2.0 clients need it
 }
 
 type clientLandings struct {
@@ -127,7 +123,7 @@ type exitRoute struct {
 	Name  string `json:"name"`
 	Label string `json:"label,omitempty"`
 	TCP   string `json:"tcp"`
-	UDP   string `json:"udp,omitempty"`
+	UDP   string `json:"udp"`
 }
 
 type exitPayload struct {
@@ -148,7 +144,7 @@ func (r tunnelRecord) clientLandings() clientPayload {
 		Landings: &clientLandings{Revision: fmt.Sprintf("l%d", r.LandingRevision), Entries: []clientEntry{}}}
 	for _, l := range r.Landings {
 		if l.Enabled {
-			p.Landings.Entries = append(p.Landings.Entries, clientEntry{Route: l.Route, Name: l.Name, ListenPort: l.ListenPort, UDP: l.UDP})
+			p.Landings.Entries = append(p.Landings.Entries, clientEntry{Route: l.Route, Name: l.Name, ListenPort: l.ListenPort, UDP: true})
 		}
 	}
 	return p
@@ -161,16 +157,9 @@ func (r tunnelRecord) exitRevision() string {
 func (r tunnelRecord) exit() exitPayload {
 	p := exitPayload{SchemaVersion: 1, Kind: "tunnel_exit", Revision: r.exitRevision(), TransportKey: r.Tunnel.TransportKey, Routes: []exitRoute{}}
 	for _, l := range r.Landings {
-		if !l.Enabled {
-			continue
+		if l.Enabled {
+			p.Routes = append(p.Routes, exitRoute{Name: l.Route, Label: l.Name, TCP: l.Address, UDP: l.Address})
 		}
-		out := exitRoute{Name: l.Route, Label: l.Name, TCP: l.Address}
-		if l.UDP {
-			if out.UDP = l.UDPAddress; out.UDP == "" {
-				out.UDP = l.Address
-			}
-		}
-		p.Routes = append(p.Routes, out)
 	}
 	return p
 }
@@ -250,20 +239,13 @@ func validDestination(address string) error {
 }
 
 func (in landingInput) landing(route string) (landing, error) {
-	l := landing{Route: route, Address: strings.TrimSpace(in.Address), UDP: in.UDP, UDPAddress: strings.TrimSpace(in.UDPAddress), ListenPort: in.ListenPort, Enabled: in.Enabled}
+	l := landing{Route: route, Address: strings.TrimSpace(in.Address), ListenPort: in.ListenPort, Enabled: in.Enabled}
 	var err error
 	if l.Name, err = validName(in.Name); err != nil {
 		return l, err
 	}
 	if err = validDestination(l.Address); err != nil {
 		return l, fmt.Errorf("落地地址：%w", err)
-	}
-	if !l.UDP {
-		l.UDPAddress = ""
-	} else if l.UDPAddress != "" {
-		if err = validDestination(l.UDPAddress); err != nil {
-			return l, fmt.Errorf("UDP 地址：%w", err)
-		}
 	}
 	if l.ListenPort < 1024 || l.ListenPort > 65535 {
 		return l, errors.New("本地端口需要在 1024-65535 之间")

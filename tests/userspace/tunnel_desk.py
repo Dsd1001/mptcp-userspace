@@ -33,7 +33,6 @@ if len(sys.argv) > 1 and sys.argv[1] == "move":
     landing = next(l for l in tunnel["landings"] if l["name"] == "icable")
     route = landing.pop("route")
     landing["name"] = "iCable"
-    landing.setdefault("udp_address", "")
     api(state["base"], state["password"], "PUT", f"/admin/api/tunnels/{tunnel['id']}/landings/{route}", landing)
     sys.exit()
 
@@ -83,7 +82,7 @@ asyncio.run(main())
         "transport_key": secrets.token_hex(32), "scheduler_mode": "weighted", "relays": [{"host": "127.0.0.1", "port": p, "download_mbps": 94} for p in forward]}})
     for i, name in enumerate(["hkbn", "hkt", "icable"]):
         tunnel = api(base, password, "POST", f"/admin/api/tunnels/{tunnel['id']}/landings", {
-            "name": name, "address": "127.0.0.1:9", "udp": False, "udp_address": "", "listen_port": ports[2 + i], "enabled": True})
+            "name": name, "address": "127.0.0.1:9", "listen_port": ports[2 + i], "enabled": True})
     config = work / "landing.json"
     config.write_text(json.dumps({"schema_version": 2, "listen": f"127.0.0.1:{ports[1]}", "provision_url": tunnel["exit_url"], "max_sessions": 8, "scheduler_mode": "auto"}))
     config.chmod(0o600)

@@ -3,10 +3,15 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -28,18 +33,22 @@ type tunnelConfig struct {
 		Revision string         `json:"revision,omitempty"`
 		Entries  []landingEntry `json:"entries"`
 	} `json:"landings"`
+	Local []landingEntry `json:"local,omitempty"` // only in what the engine receives
 }
 
 type landingEntry struct {
 	Route      string `json:"route"`
 	Name       string `json:"name,omitempty"`
 	ListenPort int    `json:"listen_port"`
-	UDP        bool   `json:"udp,omitempty"`
+	Address    string `json:"address,omitempty"` // only a landing added here has one
 }
 
 func (e landingEntry) label() string {
 	if e.Name != "" {
 		return e.Name
+	}
+	if e.Address != "" {
+		return e.Address
 	}
 	return e.Route
 }
@@ -62,6 +71,7 @@ func parseDocument(data []byte, kind string) (tunnelConfig, error) {
 	if c.SchemaVersion != 4 || c.Kind != kind {
 		return c, errors.New("不是所需的配置；如果用的是同步地址，请检查两个地址是否填反")
 	}
+	c.Local = nil
 	if c.Landings.Entries == nil {
 		c.Landings.Entries = []landingEntry{}
 	}
@@ -73,19 +83,20 @@ func (c tunnelConfig) revision() string {
 }
 
 // engineInput leaves out the landings this device has switched off.
-func (c tunnelConfig) engineInput(disabled []string) ([]byte, error) {
-	off := map[string]bool{}
-	for _, r := range disabled {
-		off[r] = true
-	}
-	entries := []landingEntry{}
-	for _, e := range c.Landings.Entries {
-		if !off[e.Route] {
-			entries = append(entries, e)
+func (c tunnelConfig) engineInput(local []landingEntry, disabled []string) ([]byte, error) {
+	c.Landings.Entries = enabledEntries(c.Landings.Entries, disabled)
+	c.Local = enabledEntries(local, disabled)
+	return json.Marshal(c)
+}
+
+func enabledEntries(entries []landingEntry, disabled []string) []landingEntry {
+	out := []landingEntry{}
+	for _, e := range entries {
+		if !slices.Contains(disabled, e.Route) {
+			out = append(out, e)
 		}
 	}
-	c.Landings.Entries = entries
-	return json.Marshal(c)
+	return out
 }
 
 func checkTunnel(c tunnelConfig) error {
@@ -111,7 +122,7 @@ func (a *App) adoptLocked(saved savedTunnel) error {
 	next.TunnelCipher = cipher
 	// Forget choices about landings that no longer exist.
 	next.DisabledRoutes = nil
-	for _, e := range saved.Config.Landings.Entries {
+	for _, e := range slices.Concat(saved.Config.Landings.Entries, a.settings.LocalLandings) {
 		for _, r := range a.settings.DisabledRoutes {
 			if r == e.Route {
 				next.DisabledRoutes = append(next.DisabledRoutes, r)
@@ -133,7 +144,7 @@ func (a *App) pushConfigLocked() error {
 	if a.engineInput == nil || a.saved == nil {
 		return nil
 	}
-	data, err := a.saved.Config.engineInput(a.settings.DisabledRoutes)
+	data, err := a.saved.Config.engineInput(a.settings.LocalLandings, a.settings.DisabledRoutes)
 	if err != nil {
 		return err
 	}
@@ -174,7 +185,7 @@ func (a *App) loadTunnelLocked() {
 func (a *App) refreshTunnelViewLocked() {
 	endpoint := a.endpointLocked()
 	urls := parseProvisioningURLs(endpoint)
-	v := TunnelView{Configured: endpoint != "" || a.saved != nil, DisplayTunnelURL: displayProvisioningEndpoint(urls.Tunnel), DisplayLandingURL: displayProvisioningEndpoint(urls.Landing), Status: "未配置", Entries: []EntryView{}}
+	v := TunnelView{Configured: endpoint != "" || a.saved != nil, DisplayTunnelURL: displayProvisioningEndpoint(urls.Tunnel), DisplayLandingURL: displayProvisioningEndpoint(urls.Landing), Status: "未配置", Entries: []EntryView{}, Local: []EntryView{}, LineLimits: []float64{}}
 	if endpoint != "" {
 		v.Status = "等待同步"
 	}
@@ -192,15 +203,28 @@ func (a *App) refreshTunnelViewLocked() {
 		default:
 			v.Status = "已同步"
 		}
-		off := map[string]bool{}
-		for _, r := range a.settings.DisabledRoutes {
-			off[r] = true
+		for _, r := range c.Tunnel.Relays {
+			limit := 0.0
+			if r.DownloadMbps != nil {
+				limit = *r.DownloadMbps * 1e6 / 8
+			}
+			v.LineLimits = append(v.LineLimits, limit)
 		}
-		for _, e := range c.Landings.Entries {
-			v.Entries = append(v.Entries, EntryView{Route: e.Route, Name: e.label(), ListenPort: e.ListenPort, UDP: e.UDP, Enabled: !off[e.Route]})
-		}
+		v.Entries = a.entryViewsLocked(c.Landings.Entries)
+	}
+	v.Local = a.entryViewsLocked(a.settings.LocalLandings)
+	for i, l := range v.Local {
+		v.Local[i].Conflict = l.Enabled && slices.ContainsFunc(v.Entries, func(e EntryView) bool { return e.Enabled && e.ListenPort == l.ListenPort })
 	}
 	a.state.Tunnel = v
+}
+
+func (a *App) entryViewsLocked(entries []landingEntry) []EntryView {
+	out := []EntryView{}
+	for _, e := range entries {
+		out = append(out, EntryView{Route: e.Route, Name: e.label(), ListenPort: e.ListenPort, Address: e.Address, Enabled: !slices.Contains(a.settings.DisabledRoutes, e.Route)})
+	}
+	return out
 }
 
 // SetProvisioningURLs stores the tunnel and landing URLs. An empty one keeps
@@ -322,6 +346,7 @@ func (a *App) sync(quiet bool) error {
 		if a.saved != nil {
 			a.state.Tunnel.Status = "同步失败，继续使用现有配置"
 		}
+		a.state.Tunnel.SyncFailed = true
 		if !quiet {
 			a.state.Problem = err.Error()
 			a.appendLogLocked("同步失败：" + err.Error())
@@ -366,7 +391,9 @@ func (a *App) ClearTunnel() error {
 	if a.state.Running || a.state.Busy {
 		return errors.New("请先停止转发")
 	}
-	a.settings.ProvisioningCipher, a.settings.TunnelCipher, a.settings.DisabledRoutes = "", "", nil
+	a.settings.ProvisioningCipher, a.settings.TunnelCipher = "", ""
+	// The landings of this device stay.
+	a.settings.DisabledRoutes = slices.DeleteFunc(a.settings.DisabledRoutes, func(r string) bool { return !hasRoute(a.settings.LocalLandings, r) })
 	a.saved = nil
 	if err := saveSettings(a.settings); err != nil {
 		return err
@@ -380,14 +407,7 @@ func (a *App) ClearTunnel() error {
 func (a *App) SetLandingEnabled(route string, enabled bool) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.saved == nil {
-		return errors.New("还没有配置")
-	}
-	known := false
-	for _, e := range a.saved.Config.Landings.Entries {
-		known = known || e.Route == route
-	}
-	if !known {
+	if !hasRoute(a.settings.LocalLandings, route) && (a.saved == nil || !hasRoute(a.saved.Config.Landings.Entries, route)) {
 		return errors.New("这个落地已不存在，请重新同步")
 	}
 	next := []string{}
@@ -404,6 +424,74 @@ func (a *App) SetLandingEnabled(route string, enabled bool) error {
 		return err
 	}
 	a.refreshTunnelViewLocked()
+	go a.emitState()
+	return a.pushConfigLocked()
+}
+
+func hasRoute(entries []landingEntry, route string) bool {
+	return slices.ContainsFunc(entries, func(e landingEntry) bool { return e.Route == route })
+}
+
+// SaveLocalLanding adds a landing to this device only, or changes the one with
+// the given route. The tunnel exit connects to host:targetPort.
+func (a *App) SaveLocalLanding(route, name string, port int, host string, targetPort int) error {
+	if port < 1024 || port > 65535 {
+		return errors.New("本地端口需要在 1024-65535 之间")
+	}
+	if targetPort < 1 || targetPort > 65535 {
+		return errors.New("目标端口需要在 1-65535 之间")
+	}
+	host = strings.Trim(strings.TrimSpace(host), "[]")
+	if host == "" {
+		return errors.New("请填写目标地址")
+	}
+	entry := landingEntry{Route: route, Name: strings.TrimSpace(name), ListenPort: port, Address: net.JoinHostPort(host, strconv.Itoa(targetPort))}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.saved == nil {
+		return errors.New("请先完成配置同步")
+	}
+	next := slices.Clone(a.settings.LocalLandings)
+	for _, e := range slices.Concat(a.saved.Config.Landings.Entries, next) {
+		if e.Route != route && e.ListenPort == port {
+			return fmt.Errorf("本地端口 %d 已被「%s」使用", port, e.label())
+		}
+	}
+	if i := slices.IndexFunc(next, func(e landingEntry) bool { return e.Route == route }); i >= 0 {
+		next[i] = entry
+	} else {
+		id := make([]byte, 4)
+		if _, err := rand.Read(id); err != nil {
+			return err
+		}
+		entry.Route = "local-" + hex.EncodeToString(id)
+		next = append(next, entry)
+	}
+	candidate := a.saved.Config
+	candidate.Local = next
+	if err := checkTunnel(candidate); err != nil {
+		return err
+	}
+	return a.storeLocalLocked(next)
+}
+
+func (a *App) RemoveLocalLanding(route string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.settings.DisabledRoutes = slices.DeleteFunc(a.settings.DisabledRoutes, func(r string) bool { return r == route })
+	return a.storeLocalLocked(slices.DeleteFunc(slices.Clone(a.settings.LocalLandings), func(e landingEntry) bool { return e.Route == route }))
+}
+
+func (a *App) storeLocalLocked(next []landingEntry) error {
+	settings := a.settings
+	settings.LocalLandings = next
+	if err := saveSettings(settings); err != nil {
+		return err
+	}
+	a.settings = settings
+	failed, status := a.state.Tunnel.SyncFailed, a.state.Tunnel.Status
+	a.refreshTunnelViewLocked()
+	a.state.Tunnel.SyncFailed, a.state.Tunnel.Status = failed, status
 	go a.emitState()
 	return a.pushConfigLocked()
 }

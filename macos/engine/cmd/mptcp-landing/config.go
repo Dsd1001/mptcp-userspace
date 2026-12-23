@@ -30,8 +30,8 @@ type Config struct {
 	Routes        []Route `json:"routes,omitempty"`
 }
 
-// Route maps a name to a TCP and, optionally, a UDP destination, each
-// "IP:port" or "domain:port".
+// Route maps a name to one destination, "IP:port" or "domain:port". UDP goes to
+// the same place unless it is given separately.
 type Route struct {
 	Name  string `json:"name"`
 	Label string `json:"label,omitempty"`
@@ -84,6 +84,13 @@ func validateRoutes(routes []Route, listen string) error {
 		}
 	}
 	return nil
+}
+
+func (r Route) udp() string {
+	if r.UDP != "" {
+		return r.UDP
+	}
+	return r.TCP
 }
 
 func (r Route) label() string {

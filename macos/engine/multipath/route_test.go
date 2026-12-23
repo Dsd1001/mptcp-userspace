@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -129,6 +130,74 @@ func TestTunnelUDPRoutes(t *testing.T) {
 	}
 	if _, err := StartClientUOTRoute(s, "127.0.0.1:0", "tcp"); err == nil {
 		t.Fatal("route without UDP accepted a UDP client")
+	}
+}
+
+func TestTunnelCustomTargets(t *testing.T) {
+	old := lookupTarget
+	t.Cleanup(func() { lookupTarget = old })
+	lookupTarget = func(_ context.Context, host string) ([]netip.Addr, error) {
+		if host == "echo.example.com" {
+			return []netip.Addr{netip.MustParseAddr("127.0.0.1")}, nil
+		}
+		return nil, errors.New("no such host")
+	}
+	srv, s, _ := tunnelPair(t, Route{Name: "a", TCP: echoTCP(t, "A:")})
+	address := echoTCP(t, "X:")
+	_, port, _ := net.SplitHostPort(address)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	for _, target := range []string{address, "echo.example.com:" + port, "echo.example.com:" + port} {
+		st, err := s.OpenRoute(ctx, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.SetDeadline(time.Now().Add(3 * time.Second))
+		st.Write([]byte("hello"))
+		st.CloseWrite()
+		if got, err := io.ReadAll(st); err != nil || string(got) != "X:hello" {
+			t.Fatalf("%s: %q %v", target, got, err)
+		}
+		st.Close()
+	}
+	for target, want := range map[string]error{"gone.example.com:80": ErrRouteUnreachable, "nohost:": ErrRouteUnknown, "0.0.0.0:80": ErrRouteUnknown, "bad host:80": ErrRouteUnknown} {
+		st, err := s.OpenRoute(ctx, target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		st.SetDeadline(time.Now().Add(4 * time.Second))
+		if _, err := st.Read(make([]byte, 1)); err == nil || !errors.Is(st.RouteError(), want) {
+			t.Fatalf("%q: %v / %v", target, err, st.RouteError())
+		}
+		st.Close()
+	}
+	u, err := StartClientUOTRoute(s, "127.0.0.1:0", udpEchoBackend(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer u.Close()
+	c, err := net.Dial("udp", u.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	c.SetDeadline(time.Now().Add(3 * time.Second))
+	c.Write([]byte("ping"))
+	b := make([]byte, 64)
+	if n, err := c.Read(b); err != nil || string(b[:n]) != "ping" {
+		t.Fatalf("UDP: %q %v", b[:n], err)
+	}
+	if got := srv.CustomSnapshot(); got.Opened != 3 || got.Failed != 1 || got.Uploaded != 15 {
+		t.Fatalf("stats %+v", got)
+	}
+	if got := srv.RouteSnapshots(); len(got) != 1 || got[0].Opened != 0 {
+		t.Fatalf("named routes changed: %+v", got)
+	}
+	for i := range maxCustomTargets + 10 {
+		srv.route(net.JoinHostPort("192.0.2.1", strconv.Itoa(i+1)))
+	}
+	if n := len(srv.custom.known); n > maxCustomTargets {
+		t.Fatalf("%d targets remembered", n)
 	}
 }
 

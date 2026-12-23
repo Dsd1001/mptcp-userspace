@@ -11,7 +11,7 @@ Each tunnel has three URLs. Each has its own 256-bit secret and can be rotated a
 | URL | For | Content |
 |---|---|---|
 | `/v1/tunnel/[alias/]<secret>` | clients | Relays, transport key, scheduler |
-| `/v1/landing/[alias/]<secret>` | clients | landing names, local ports, UDP |
+| `/v1/landing/[alias/]<secret>` | clients | landing names, local ports |
 | `/v1/exit/<secret>` | the tunnel Landing | transport key and the real address of every landing |
 
 A client needs the first two, from the same tunnel; both carry the tunnel's `id`, and a client refuses a pair that does not match. Clients never receive a destination address. The alias is optional and only makes the URL readable: 1-64 lowercase letters, digits, `-` or `_`.

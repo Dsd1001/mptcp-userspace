@@ -347,12 +347,12 @@ func TestProductMalformedServiceIsStreamScoped(t *testing.T) {
 		t.Fatal(err)
 	}
 	st.SetDeadline(time.Now().Add(2 * time.Second))
-	if _, err = st.Write([]byte("MPS2\x02\x21")); err != nil {
+	if _, err = st.Write([]byte("MPS9\x02\x00")); err != nil {
 		t.Fatal(err)
 	}
 	var b [1]byte
 	if _, err = st.Read(b[:]); err == nil {
-		t.Fatal("reserved flags accepted")
+		t.Fatal("unknown request accepted")
 	}
 	st.Close()
 	if count.Load() != 0 {
