@@ -17,17 +17,18 @@ type EntryView struct {
 }
 
 type TunnelView struct {
-	Configured      bool        `json:"configured"`
-	Loaded          bool        `json:"loaded"`
-	DisplayEndpoint string      `json:"display_endpoint"`
-	Name            string      `json:"name"`
-	TunnelRevision  string      `json:"tunnel_revision"`
-	LandingRevision string      `json:"landing_revision"`
-	SchedulerMode   string      `json:"scheduler_mode"`
-	RelayCount      int         `json:"relay_count"`
-	FetchedAt       string      `json:"fetched_at"`
-	Status          string      `json:"status"`
-	Entries         []EntryView `json:"entries"`
+	Configured        bool        `json:"configured"`
+	Loaded            bool        `json:"loaded"`
+	DisplayTunnelURL  string      `json:"display_tunnel_url"`
+	DisplayLandingURL string      `json:"display_landing_url"`
+	Name              string      `json:"name"`
+	TunnelRevision    string      `json:"tunnel_revision"`
+	LandingRevision   string      `json:"landing_revision"`
+	SchedulerMode     string      `json:"scheduler_mode"`
+	RelayCount        int         `json:"relay_count"`
+	FetchedAt         string      `json:"fetched_at"`
+	Status            string      `json:"status"`
+	Entries           []EntryView `json:"entries"`
 }
 
 // EntryStatus is what the engine reports for one local entry.

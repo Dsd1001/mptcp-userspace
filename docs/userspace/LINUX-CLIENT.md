@@ -1,6 +1,6 @@
 # Linux Client — MPTCP Userspace v2.0.0
 
-The headless Linux Client uses the same Go MPX/4 engine as MPTCP Desk. It keeps one shared tunnel and opens one local port per landing. See [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md) for the whole design. 2.0 does not work with 1.x Landings or Profiles.
+The headless Linux Client uses the same Go MPX/4 engine as MPTCP Desk. It keeps one shared tunnel and opens one local port per landing. See [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md) for the whole design. It works only with a 2.0 Landing.
 
 Published builds are static `CGO_ENABLED=0` ELF binaries:
 
@@ -25,7 +25,7 @@ Configuration is read from stdin. Events are written to stdout as one JSON objec
 ## Managed configuration
 
 ```json
-{"url": "https://config.example.com/v1/tunnel/<secret>"}
+{"tunnel_url": "https://config.example.com/v1/tunnel/<secret>", "landing_url": "https://config.example.com/v1/landing/<secret>"}
 ```
 
 ```sh
@@ -37,7 +37,7 @@ Configuration is read from stdin. Events are written to stdout as one JSON objec
 
 Add `"entries": ["<route>", ...]` to open only some landings.
 
-Remote URLs require HTTPS. Loopback HTTP is accepted for development. Redirects are rejected. Treat the complete URL as a password and keep the file at mode `0600`.
+Remote URLs require HTTPS. Loopback HTTP is accepted for development. Redirects are rejected. Both URLs must belong to the same tunnel. Treat them as passwords and keep the file at mode `0600`.
 
 ## Local configuration
 

@@ -11,8 +11,9 @@ final class Model: ObservableObject {
     @Published var lastSync: Date?
     @Published var disabledRoutes = Set<String>()
     @Published var entryStatus: [String: EntryStatus] = [:]
-    @Published var provisioningURL = ""
-    @Published var provisioningInput = ""
+    @Published var provisioningURLs: ProvisioningURLs?
+    @Published var tunnelURLInput = ""
+    @Published var landingURLInput = ""
     @Published var provisioningSyncing = false
     @Published var provisioningStatus = "未配置"
     private var refreshTimer: Timer?
@@ -24,7 +25,7 @@ final class Model: ObservableObject {
     @Published var schedulerModeSwitches: UInt64 = 0
     @Published var lastSchedulerModeReason = ""
     static func schedulerTitle(_ value: String) -> String { SchedulerPolicy(rawValue:value)?.title ?? "等待引擎回报" }
-    var provisioned: Bool { !provisioningURL.isEmpty }
+    var provisioned: Bool { provisioningURLs != nil }
     var enabledEntries: [TunnelConfig.Entry] { (config?.landings.entries ?? []).filter { !disabledRoutes.contains($0.route) } }
     @Published var tcpPaths: [PathMetric] = []
     @Published var reorderBytes = 0
@@ -246,10 +247,10 @@ final class Model: ObservableObject {
     func loadConfiguration() {
         disabledRoutes = Set(UserDefaults.standard.stringArray(forKey: Self.disabledRoutesKey) ?? [])
         do {
-            provisioningURL = try ProvisioningURLStore.load() ?? ""
-            if provisioned {
+            provisioningURLs = try ProvisioningURLStore.load()
+            if let provisioningURLs {
                 provisioningStatus = "等待同步"
-                if let cached = try TunnelCacheStore.load(endpoint: provisioningURL) {
+                if let cached = try TunnelCacheStore.load(provisioningURLs) {
                     config = cached.config; lastSync = cached.fetchedAt; configFromCache = true
                     provisioningStatus = "使用上次同步的配置"
                 }
@@ -306,18 +307,32 @@ final class Model: ObservableObject {
         if let failure { throw Message(failure) }
     }
 
-    func saveProvisioningURL() {
-        let cleaned = provisioningInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        do { try setProvisioningURL(cleaned); provisioningInput = ""; syncProvisioning() }
-        catch { problem = error.localizedDescription }
+    // An empty field keeps the stored address, so either can be replaced alone.
+    func saveProvisioningURLs() {
+        do {
+            try setProvisioningURLs(ProvisioningURLs(
+                tunnel_url: try endpoint("隧道", tunnelURLInput, stored: provisioningURLs?.tunnel_url),
+                landing_url: try endpoint("落地", landingURLInput, stored: provisioningURLs?.landing_url)))
+            tunnelURLInput = ""; landingURLInput = ""
+            syncProvisioning()
+        } catch { problem = error.localizedDescription }
+    }
+
+    private func endpoint(_ label: String, _ input: String, stored: String?) throws -> String {
+        let cleaned = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty {
+            guard let stored else { throw Message("还需要填写\(label)同步地址") }
+            return stored
+        }
+        do { return try RelayProvisioningClient.endpointURL(cleaned).absoluteString }
+        catch { throw Message("\(label)同步地址：\(error.localizedDescription)") }
     }
 
     // The running engine keeps its configuration until the first sync succeeds.
-    private func setProvisioningURL(_ endpoint: String) throws {
-        _ = try RelayProvisioningClient.endpointURL(endpoint)
-        guard endpoint != provisioningURL else { return }
-        try ProvisioningURLStore.save(endpoint)
-        provisioningURL = endpoint
+    private func setProvisioningURLs(_ urls: ProvisioningURLs) throws {
+        guard urls != provisioningURLs else { return }
+        try ProvisioningURLStore.save(urls)
+        provisioningURLs = urls
         provisioningStatus = "等待同步"
         problem = nil
         append("同步地址已保存")
@@ -330,7 +345,7 @@ final class Model: ObservableObject {
             try ImportedTunnelStore.delete()
             try? TunnelCacheStore.delete()
             UserDefaults.standard.removeObject(forKey: Self.disabledRoutesKey)
-            provisioningURL = ""; provisioningInput = ""; provisioningStatus = "未配置"
+            provisioningURLs = nil; tunnelURLInput = ""; landingURLInput = ""; provisioningStatus = "未配置"
             config = nil; configFromCache = false; lastSync = nil; disabledRoutes = []; entryStatus = [:]; problem = nil
             append("配置已清除")
         } catch { problem = error.localizedDescription }
@@ -350,23 +365,22 @@ final class Model: ObservableObject {
     // failure leaves the current configuration in use without raising an alert.
     func syncProvisioning(startAfterSync: Bool = false, automatic: Bool = false, quiet: Bool = false) {
         guard !provisioningSyncing else { return }
-        guard provisioned else { if !quiet { problem = "请先填写同步地址" }; return }
-        let endpoint = provisioningURL
+        guard let urls = provisioningURLs else { if !quiet { problem = "请先填写同步地址" }; return }
         provisioningSyncing = true
         if !quiet { provisioningStatus = "正在同步…"; problem = nil }
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let result = try await RelayProvisioningClient.fetch(endpoint: endpoint)
+                let result = try await RelayProvisioningClient.fetch(urls)
                 let changed = result.config != self.config
                 if changed { try await self.check(result.config) }
-                guard endpoint == self.provisioningURL else {
+                guard urls == self.provisioningURLs else {
                     self.provisioningSyncing = false
                     self.syncProvisioning(startAfterSync: startAfterSync, automatic: automatic, quiet: quiet)
                     return
                 }
                 let now = Date()
-                try TunnelCacheStore.save(result.response, endpoint: endpoint, fetchedAt: now)
+                try TunnelCacheStore.save(result.response, urls: urls, fetchedAt: now)
                 self.lastSync = now; self.configFromCache = false
                 self.provisioningStatus = "已同步"
                 self.provisioningSyncing = false
@@ -375,7 +389,7 @@ final class Model: ObservableObject {
                 if startAfterSync { self.launch("run", automatic: automatic) }
             } catch {
                 self.provisioningSyncing = false
-                if endpoint != self.provisioningURL {
+                if urls != self.provisioningURLs {
                     self.syncProvisioning(startAfterSync: startAfterSync, automatic: automatic, quiet: quiet)
                     return
                 }
@@ -388,9 +402,9 @@ final class Model: ObservableObject {
         }
     }
 
-    func applyRemoteAssignedProvisioningURL(_ endpoint: String) throws {
+    func applyRemoteAssignedURLs(tunnel: String, landing: String) throws {
         guard remoteManagementEnabled else { throw Message("远程管理未在本机启用") }
-        try setProvisioningURL(endpoint.trimmingCharacters(in: .whitespacesAndNewlines))
+        try setProvisioningURLs(ProvisioningURLs(tunnel_url: try endpoint("隧道", tunnel, stored: nil), landing_url: try endpoint("落地", landing, stored: nil)))
         syncProvisioning()
     }
 
@@ -425,7 +439,7 @@ final class Model: ObservableObject {
         try ImportedTunnelStore.save(next)
         try ProvisioningURLStore.delete()
         try? TunnelCacheStore.delete()
-        provisioningURL = ""; provisioningStatus = "来自导入的文件"
+        provisioningURLs = nil; provisioningStatus = "来自导入的文件"
         configFromCache = false; lastSync = nil; problem = nil
         try adopt(next)
         append("配置文件已导入")
@@ -825,15 +839,24 @@ struct DesktopView: View {
         .padding(10).background(enabled ? Color.indigo.opacity(0.07) : Color.black.opacity(0.025)).clipShape(RoundedRectangle(cornerRadius: 10))
     }
 
+    private func urlField(_ title: String, _ text: Binding<String>) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(title).font(.system(size: 11)).foregroundColor(.secondary)
+            SecureField(model.provisioned ? "已保存；粘贴新地址可更换" : "粘贴完整地址", text: text).textFieldStyle(.roundedBorder)
+        }
+    }
+
     private var sourceCard: some View {
         DeskCard {
             VStack(alignment: .leading, spacing: 4) {
                 Text("配置来源").font(.system(size: 15, weight: .semibold))
-                Text("填写 Provision「隧道」页的设备同步地址；没有 Provision 时可以导入配置文件。").font(.system(size: 11)).foregroundColor(.secondary)
+                Text("填写 Provision「隧道」页的隧道同步地址和落地同步地址；没有 Provision 时可以导入配置文件。").font(.system(size: 11)).foregroundColor(.secondary)
             }
-            HStack(spacing: 8) {
-                SecureField(model.provisioned ? "已保存；粘贴新地址可更换" : "粘贴设备同步地址", text: $model.provisioningInput).textFieldStyle(.roundedBorder)
-                Button("保存并同步") { model.saveProvisioningURL() }.disabled(model.provisioningSyncing || model.provisioningInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            HStack(alignment: .bottom, spacing: 8) {
+                urlField("隧道同步地址", $model.tunnelURLInput)
+                urlField("落地同步地址", $model.landingURLInput)
+                Button("保存并同步") { model.saveProvisioningURLs() }
+                    .disabled(model.provisioningSyncing || (model.tunnelURLInput + model.landingURLInput).trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
             if let config = model.config {
                 Text("\(config.name ?? "隧道") · \(config.tunnel.relays.count) 台 Relay · 调度 \(Model.schedulerTitle(config.tunnel.scheduler_mode ?? "auto"))").font(.system(size: 11))

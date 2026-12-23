@@ -5,9 +5,9 @@ import Foundation
 // Drives the Desk model against a local engine, Landing and Provisioning
 // server, then renders the views. Usage:
 //   TunnelHarness OUTPUT_DIR INPUT_JSON
-// INPUT_JSON: {"url", "import", "move_command": [...]}. Uses KeychainStub, a
+// INPUT_JSON: {"tunnel_url", "landing_url", "imported", "move": [...]}. Uses KeychainStub, a
 // private cache folder and its own preferences domain.
-struct HarnessInput: Decodable { var url: String; var imported: String; var move: [String] }
+struct HarnessInput: Decodable { var tunnel_url: String; var landing_url: String; var imported: String; var move: [String] }
 
 @main struct TunnelHarness {
     @MainActor static func wait(_ what: String, _ ok: () -> Bool) {
@@ -43,7 +43,7 @@ struct HarnessInput: Decodable { var url: String; var imported: String; var move
         setenv("MPTCP_DESK_CACHE_DIR", output.appendingPathComponent("cache").path, 1)
         let input = try JSONDecoder().decode(HarnessInput.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
 
-        for old in [#"{"schema_version":1}"#, #"{"schema_version":2,"kind":"bundle"}"#, "[]"] {
+        for old in [#"{"schema_version":1}"#, #"{"schema_version":4,"kind":"landings"}"#, "[]"] {
             do { _ = try TunnelConfig.parse(Data(old.utf8)); fatalError("accepted \(old)") } catch is ProfileError {}
         }
         let m = Model.shared
@@ -51,9 +51,14 @@ struct HarnessInput: Decodable { var url: String; var imported: String; var move
         m.startForwarding(); precondition(m.problem != nil && !m.busy)
         try render("empty", output)
 
-        m.provisioningInput = " " + input.url + "\n"; m.saveProvisioningURL()
+        m.tunnelURLInput = input.tunnel_url; m.saveProvisioningURLs()
+        precondition(!m.provisioned && m.problem != nil && !m.tunnelURLInput.isEmpty)
+        m.tunnelURLInput = input.landing_url; m.landingURLInput = input.tunnel_url; m.saveProvisioningURLs()
+        wait("swapped") { !m.provisioningSyncing }
+        precondition(m.config == nil && m.problem != nil && !m.problem!.contains(input.tunnel_url))
+        m.tunnelURLInput = " " + input.tunnel_url + "\n"; m.landingURLInput = input.landing_url; m.saveProvisioningURLs()
         wait("sync") { m.config != nil && !m.provisioningSyncing }
-        precondition(m.provisioningInput.isEmpty && m.config!.landings.entries.count == 3)
+        precondition(m.tunnelURLInput.isEmpty && m.landingURLInput.isEmpty && m.config!.landings.entries.count == 3)
         let attributes = try FileManager.default.attributesOfItem(atPath: TunnelCacheStore.cacheURL().path)
         precondition((attributes[.posixPermissions] as? NSNumber)?.intValue == 0o600)
         let cache = try String(contentsOf: TunnelCacheStore.cacheURL(), encoding: .utf8)
@@ -85,7 +90,7 @@ struct HarnessInput: Decodable { var url: String; var imported: String; var move
         precondition(m.configFromCache && m.config!.landings.revision != before)
 
         let secret = m.config!.tunnel.transport_key
-        precondition(!m.logs.contains { $0.contains(secret) || $0.contains(input.url) })
+        precondition(!m.logs.contains { $0.contains(secret) || $0.contains(input.tunnel_url) || $0.contains(input.landing_url) })
         var imported: Error?, done = false
         Task { @MainActor in
             do { try await m.importTunnel(Data(input.imported.utf8)) } catch { imported = error }
@@ -96,7 +101,7 @@ struct HarnessInput: Decodable { var url: String; var imported: String; var move
         wait("import applied") { m.running && open(m.config!.landings.entries[0].listen_port) }
 
         m.remoteManagementEnabled = false
-        m.applyRemoteDesiredState(RemoteDesiredState(revision: 9, desired_state: "stopped", provisioning_url: input.url))
+        m.applyRemoteDesiredState(RemoteDesiredState(revision: 9, desired_state: "stopped", tunnel_url: input.tunnel_url, landing_url: input.landing_url))
         precondition(!m.provisioned && m.running)
 
         let port = m.config!.landings.entries[0].listen_port

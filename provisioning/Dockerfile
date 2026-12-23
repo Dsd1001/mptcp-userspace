@@ -12,7 +12,7 @@ RUN CGO_ENABLED=0 GOOS="$TARGETOS" GOARCH="$TARGETARCH" go build -trimpath -buil
 FROM gcr.io/distroless/static-debian12:nonroot
 COPY --from=build /out/mpx-provision /usr/local/bin/mpx-provision
 ENV MPX_PROVISION_LISTEN=0.0.0.0:8088
-ENV MPX_PROVISION_DATA=/data/profiles.json
+ENV MPX_PROVISION_DATA_DIR=/data
 VOLUME ["/data"]
 EXPOSE 8088
 ENTRYPOINT ["/usr/local/bin/mpx-provision"]

@@ -26,8 +26,8 @@ func testTunnelConfig() tunnelConfig {
 	return c
 }
 
-func TestParseTunnelRejectsOldDocuments(t *testing.T) {
-	for _, text := range []string{"", "[]", `{"schema_version":1}`, `{"schema_version":2,"kind":"bundle"}`} {
+func TestParseTunnelRejectsOtherDocuments(t *testing.T) {
+	for _, text := range []string{"", "[]", `{"schema_version":1}`, `{"schema_version":4,"kind":"landings"}`} {
 		if _, err := parseTunnel([]byte(text)); err == nil {
 			t.Errorf("%q accepted", text)
 		}
@@ -82,35 +82,48 @@ func TestDPAPIRoundTrip(t *testing.T) {
 func TestProvisioningEncryptedEnvelope(t *testing.T) {
 	tokenBytes := bytesRepeat(0x23, 32)
 	token := hex.EncodeToString(tokenBytes)
-	payload, err := json.Marshal(testTunnelConfig())
-	if err != nil {
-		t.Fatal(err)
+	c := testTunnelConfig()
+	c.ID = "x"
+	document := func(kind, id string) []byte {
+		d := c
+		d.Kind, d.ID = kind, id
+		payload, err := json.Marshal(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return encryptProvisioningForTest(t, payload, tokenBytes)
 	}
-	sealed := encryptProvisioningForTest(t, payload, tokenBytes)
+	documents := map[string][]byte{"tunnel": document("tunnel", "x"), "landing": document("landings", "x"), "other": document("landings", "y")}
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasSuffix(r.URL.Path, token) {
 			t.Errorf("unexpected path %s", r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write(sealed)
+		_, _ = w.Write(documents[strings.Split(r.URL.Path, "/")[2]])
 	}))
 	defer srv.Close()
 
-	c, err := fetchTunnel(srv.URL + "/v1/tunnel/" + token)
+	at := func(kind string) string { return srv.URL + "/v1/" + kind + "/" + token }
+	got, err := fetchTunnel(provisioningURLs{at("tunnel"), at("landing")})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c.Name != "HK" || len(c.Landings.Entries) != 2 {
-		t.Fatalf("unexpected document: %+v", c)
+	if got.Kind != "tunnel" || got.Name != "HK" || len(got.Landings.Entries) != 2 {
+		t.Fatalf("unexpected document: %+v", got)
+	}
+	for _, bad := range []provisioningURLs{{at("landing"), at("tunnel")}, {at("tunnel"), at("other")}, {at("tunnel"), at("tunnel")}} {
+		if _, err := fetchTunnel(bad); err == nil {
+			t.Fatal("accepted URLs that do not belong together")
+		}
 	}
 }
 
 func TestProvisioningRejectsPublicHTTP(t *testing.T) {
-	if _, err := validateProvisioningURL("http://example.com/v1/config/" + strings.Repeat("0", 64)); err == nil {
+	if _, err := validateProvisioningURL("http://example.com/v1/tunnel/" + strings.Repeat("0", 64)); err == nil {
 		t.Fatal("public HTTP provisioning URL accepted")
 	}
-	if _, err := validateProvisioningURL("http://127.0.0.1/v1/config/" + strings.Repeat("0", 64)); err != nil {
+	if _, err := validateProvisioningURL("http://127.0.0.1/v1/tunnel/" + strings.Repeat("0", 64)); err != nil {
 		t.Fatalf("loopback HTTP provisioning rejected: %v", err)
 	}
 }

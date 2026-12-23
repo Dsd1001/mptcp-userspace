@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"reflect"
 	"strconv"
-	"strings"
 	"testing"
 	"time"
 )
@@ -48,7 +47,7 @@ func faultedDeviceStore(t *testing.T) (*deviceStore, string, adminDevice) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	created, err := store.create("Faulted", "", "", "stopped")
+	created, err := store.create("Faulted", "", "stopped")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -156,25 +155,21 @@ func TestDeviceMutatorsAreFailureAtomic(t *testing.T) {
 
 func TestDeviceControlPairDesiredReportAndRevoke(t *testing.T) {
 	dir := t.TempDir()
-	st, err := newStore(filepath.Join(dir, "profiles.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	bs, err := newBundleStore(filepath.Join(dir, "bundles.json"))
-	if err != nil {
-		t.Fatal(err)
-	}
 	devicePath := filepath.Join(dir, "devices.json")
 	ds, err := newDeviceStore(devicePath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	profile, err := st.create("Remote Profile", validConfig())
+	ts, err := newTunnelStore(filepath.Join(dir, "tunnels.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tunnel, err := ts.create(testTunnel())
 	if err != nil {
 		t.Fatal(err)
 	}
 	a := &app{
-		store: st, bundles: bs, devices: ds,
+		tunnels: ts, devices: ds,
 		adminUser: "admin", adminPass: "secret",
 		publicBase: "https://cfg.example.test",
 	}
@@ -183,8 +178,7 @@ func TestDeviceControlPairDesiredReportAndRevoke(t *testing.T) {
 	client := srv.Client()
 
 	create := adminDeviceInput{
-		Name: "Home MacBook", AssignmentType: "profile",
-		AssignmentID: profile.ID, DesiredState: "stopped",
+		Name: "Home MacBook", TunnelID: tunnel.ID, DesiredState: "stopped",
 	}
 	resp := adminJSON(t, client, http.MethodPost, srv.URL+"/admin/api/devices", create)
 	if resp.StatusCode != http.StatusCreated {
@@ -262,17 +256,16 @@ func TestDeviceControlPairDesiredReportAndRevoke(t *testing.T) {
 		t.Fatal(err)
 	}
 	poll.Body.Close()
-	if desired.DesiredState != "stopped" || desired.AssignmentType != "profile" || desired.AssignmentID != profile.ID {
+	if desired.DesiredState != "stopped" || desired.TunnelID != tunnel.ID {
 		t.Fatalf("bad desired state: %+v", desired)
 	}
-	if !strings.HasPrefix(desired.ProvisioningURL, "https://cfg.example.test/v1/config/") {
-		t.Fatalf("bad provisioning URL: %q", desired.ProvisioningURL)
+	if desired.TunnelURL != "https://cfg.example.test/v1/tunnel/"+tunnel.Token || desired.LandingURL != "https://cfg.example.test/v1/landing/"+tunnel.LandingToken {
+		t.Fatalf("bad provisioning URLs: %q %q", desired.TunnelURL, desired.LandingURL)
 	}
 	oldRevision := desired.Revision
 
 	update := adminDeviceInput{
-		Name: "Home MacBook", AssignmentType: "profile",
-		AssignmentID: profile.ID, DesiredState: "running",
+		Name: "Home MacBook", TunnelID: tunnel.ID, DesiredState: "running",
 	}
 	adminUpdate := adminJSON(t, client, http.MethodPut, srv.URL+"/admin/api/devices/"+admin.ID, update)
 	if adminUpdate.StatusCode != http.StatusOK {
@@ -297,8 +290,8 @@ func TestDeviceControlPairDesiredReportAndRevoke(t *testing.T) {
 
 	report := deviceObserved{
 		AppVersion: "0.10.6", Running: true, Status: "多配置入口已启动",
-		ConfigRevision: "r9", BundleID: "bundle-a",
-		ProfileStatus: map[string]string{"a": "已启动"},
+		ConfigRevision: "r9", TunnelID: tunnel.ID,
+		LandingStatus: map[string]string{"a": "已启动"},
 	}
 	reportResp := deviceRequest(t, client, http.MethodPost, srv.URL+"/v1/device/report", paired.DeviceID, paired.DeviceSecret, report)
 	if reportResp.StatusCode != http.StatusNoContent {
@@ -382,10 +375,8 @@ func TestDeviceControlPairDesiredReportAndRevoke(t *testing.T) {
 
 func TestDeviceControlRejectsUnknownCommandAndCrossDeviceSecret(t *testing.T) {
 	dir := t.TempDir()
-	st, _ := newStore(filepath.Join(dir, "profiles.json"))
-	bs, _ := newBundleStore(filepath.Join(dir, "bundles.json"))
 	ds, _ := newDeviceStore(filepath.Join(dir, "devices.json"))
-	a := &app{store: st, bundles: bs, devices: ds, adminUser: "admin", adminPass: "secret"}
+	a := &app{devices: ds, adminUser: "admin", adminPass: "secret", tunnels: &tunnelStore{}}
 	srv := httptest.NewServer(a.handler())
 	defer srv.Close()
 	client := srv.Client()
@@ -421,7 +412,7 @@ func TestDeviceControlRejectsUnknownCommandAndCrossDeviceSecret(t *testing.T) {
 	}
 	cross.Body.Close()
 
-	raw := []byte(`{"name":"A","desired_state":"running","assignment_type":"","assignment_id":"","command":"rm -rf /"}`)
+	raw := []byte(`{"name":"A","desired_state":"running","tunnel_id":"","command":"rm -rf /"}`)
 	req, _ := http.NewRequest(http.MethodPut, srv.URL+"/admin/api/devices/"+aCred.DeviceID, bytes.NewReader(raw))
 	req.SetBasicAuth("admin", "secret")
 	req.Header.Set("Content-Type", "application/json")
@@ -437,10 +428,8 @@ func TestDeviceControlRejectsUnknownCommandAndCrossDeviceSecret(t *testing.T) {
 
 func TestDeviceControlLongPollWakesOnDesiredChange(t *testing.T) {
 	dir := t.TempDir()
-	st, _ := newStore(filepath.Join(dir, "profiles.json"))
-	bs, _ := newBundleStore(filepath.Join(dir, "bundles.json"))
 	ds, _ := newDeviceStore(filepath.Join(dir, "devices.json"))
-	a := &app{store: st, bundles: bs, devices: ds, adminUser: "admin", adminPass: "secret"}
+	a := &app{devices: ds, adminUser: "admin", adminPass: "secret", tunnels: &tunnelStore{}}
 	srv := httptest.NewServer(a.handler())
 	defer srv.Close()
 	client := srv.Client()

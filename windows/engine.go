@@ -98,7 +98,7 @@ func (a *App) Start() error {
 		a.mu.Unlock()
 		return nil
 	}
-	needSync := a.saved == nil && a.settings.ProvisioningCipher != ""
+	needSync := a.saved == nil && a.endpointLocked() != ""
 	a.mu.Unlock()
 	if needSync {
 		if err := a.SyncProvisioning(); err != nil {

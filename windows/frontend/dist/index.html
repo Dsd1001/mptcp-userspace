@@ -52,9 +52,10 @@
       </section>
 
       <section class="card section-card">
-        <div class="section-heading"><div><h2>配置来源</h2><p>填写 Provision「隧道」页的设备同步地址；没有 Provision 时可以导入配置文件。</p></div></div>
+        <div class="section-heading"><div><h2>配置来源</h2><p>填写 Provision「隧道」页的隧道同步地址和落地同步地址；没有 Provision 时可以导入配置文件。</p></div></div>
         <div class="managed-url-row">
-          <label class="field grow"><span>同步地址</span><input id="provisioningURL" type="password" autocomplete="off" placeholder="粘贴完整地址" /><small id="managedEndpointLabel">尚未配置</small></label>
+          <label class="field grow"><span>隧道同步地址</span><input id="tunnelURL" type="password" autocomplete="off" placeholder="粘贴完整地址" /><small id="tunnelURLLabel">尚未配置</small></label>
+          <label class="field grow"><span>落地同步地址</span><input id="landingURL" type="password" autocomplete="off" placeholder="粘贴完整地址" /><small id="landingURLLabel">尚未配置</small></label>
           <button id="saveProvisioningBtn" class="button primary">保存并同步</button>
         </div>
         <div id="managedSummary" class="managed-summary"></div>

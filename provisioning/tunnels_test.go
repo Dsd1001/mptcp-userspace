@@ -13,15 +13,13 @@ import (
 func tunnelApp(t *testing.T) (*httptest.Server, string) {
 	t.Helper()
 	dir := t.TempDir()
-	st, _ := newStore(filepath.Join(dir, "profiles.json"))
-	bs, _ := newBundleStore(filepath.Join(dir, "bundles.json"))
 	ds, _ := newDeviceStore(filepath.Join(dir, "devices.json"))
 	path := filepath.Join(dir, "tunnels.json")
 	ts, err := newTunnelStore(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := &app{store: st, bundles: bs, devices: ds, tunnels: ts, adminUser: "admin", adminPass: "secret"}
+	a := &app{devices: ds, tunnels: ts, adminUser: "admin", adminPass: "secret"}
 	srv := httptest.NewServer(a.handler())
 	t.Cleanup(srv.Close)
 	return srv, path
@@ -78,9 +76,16 @@ func TestTunnelFlow(t *testing.T) {
 		t.Fatalf("revisions: %+v", v)
 	}
 
-	var c clientPayload
-	plain := fetchPayload(t, srv, v.ClientURL, &c)
-	if c.SchemaVersion != 4 || c.Kind != "tunnel" || len(c.Tunnel.Relays) != 2 || len(c.Landings.Entries) != 1 || c.Landings.Entries[0].ListenPort != 11002 || !c.Landings.Entries[0].UDP {
+	var c, tn clientPayload
+	plain := fetchPayload(t, srv, v.TunnelURL, &tn)
+	if tn.SchemaVersion != 4 || tn.Kind != "tunnel" || tn.Landings != nil || tn.Tunnel == nil || len(tn.Tunnel.Relays) != 2 {
+		t.Fatalf("tunnel payload: %s", plain)
+	}
+	plain = fetchPayload(t, srv, v.LandingURL, &c)
+	if strings.Contains(plain, "transport_key") || c.ID != tn.ID {
+		t.Fatalf("landing payload: %s", plain)
+	}
+	if c.SchemaVersion != 4 || c.Kind != "landings" || c.Tunnel != nil || c.Landings == nil || len(c.Landings.Entries) != 1 || c.Landings.Entries[0].ListenPort != 11002 || !c.Landings.Entries[0].UDP {
 		t.Fatalf("client payload: %s", plain)
 	}
 	if strings.Contains(plain, "example.com") || strings.Contains(plain, "8443") {
@@ -91,8 +96,9 @@ func TestTunnelFlow(t *testing.T) {
 	if e.Kind != "tunnel_exit" || len(e.Routes) != 1 || e.Routes[0].TCP != "hkt.example.com:8443" || e.Routes[0].UDP != "hkt.example.com:8443" || e.Routes[0].Name != c.Landings.Entries[0].Route {
 		t.Fatalf("exit payload: %+v", e)
 	}
-	// Neither token opens the other document.
-	for _, url := range []string{strings.Replace(v.ClientURL, "/tunnel/", "/exit/", 1), strings.Replace(v.ExitURL, "/exit/", "/tunnel/", 1)} {
+	// No token opens another document.
+	for _, url := range []string{strings.Replace(v.TunnelURL, "/tunnel/", "/exit/", 1), strings.Replace(v.TunnelURL, "/tunnel/", "/landing/", 1),
+		strings.Replace(v.LandingURL, "/landing/", "/exit/", 1), strings.Replace(v.LandingURL, "/landing/", "/tunnel/", 1), strings.Replace(v.ExitURL, "/exit/", "/tunnel/", 1)} {
 		if resp, _ := srv.Client().Get(url); resp.StatusCode != 404 {
 			t.Fatalf("crossed token: %d", resp.StatusCode)
 		}
@@ -115,18 +121,40 @@ func TestTunnelFlow(t *testing.T) {
 	}
 
 	old := v
-	call(t, srv, "POST", base+"/rotate", nil, &v, 200)
-	if v.ClientURL == old.ClientURL || v.ExitURL != old.ExitURL {
+	call(t, srv, "POST", base+"/rotate/tunnel", nil, &v, 200)
+	if v.TunnelURL == old.TunnelURL || v.LandingURL != old.LandingURL || v.ExitURL != old.ExitURL {
 		t.Fatal("rotate changed the wrong address")
 	}
-	call(t, srv, "POST", base+"/rotate-exit", nil, &v, 200)
-	if v.ExitURL == old.ExitURL {
-		t.Fatal("exit address was not rotated")
+	call(t, srv, "POST", base+"/rotate/landing", nil, &v, 200)
+	call(t, srv, "POST", base+"/rotate/exit", nil, &v, 200)
+	if v.ExitURL == old.ExitURL || v.LandingURL == old.LandingURL {
+		t.Fatal("address was not rotated")
+	}
+	call(t, srv, "POST", base+"/rotate/other", nil, nil, 405)
+
+	// The alias only makes the client URLs readable; the token stays required.
+	alias, bad := "HK-1", "a/b"
+	plainURL := v.TunnelURL
+	next.APIAlias = &bad
+	call(t, srv, "PUT", base, next, nil, 400)
+	next.APIAlias = &alias
+	call(t, srv, "PUT", base, next, &v, 200)
+	next.APIAlias = nil
+	call(t, srv, "PUT", base, next, &v, 200)
+	if v.TunnelRevision != 2 || !strings.Contains(v.TunnelURL, "/v1/tunnel/hk-1/") || !strings.Contains(v.LandingURL, "/v1/landing/hk-1/") || strings.Contains(v.ExitURL, "hk-1") {
+		t.Fatalf("alias: %+v", v)
+	}
+	fetchPayload(t, srv, v.TunnelURL, &tn)
+	fetchPayload(t, srv, v.LandingURL, &c)
+	for _, url := range []string{plainURL, srv.URL + "/v1/tunnel/hk-1", srv.URL + "/v1/tunnel/hk-1/"} {
+		if resp, _ := srv.Client().Get(url); resp.StatusCode != 404 {
+			t.Fatalf("%d for an incomplete address", resp.StatusCode)
+		}
 	}
 
 	var d adminDevice
-	call(t, srv, "POST", "/admin/api/devices", adminDeviceInput{Name: "Mac", AssignmentType: "tunnel", AssignmentID: v.ID, DesiredState: "running"}, &d, 201)
-	call(t, srv, "POST", "/admin/api/devices", adminDeviceInput{Name: "Mac", AssignmentType: "tunnel", AssignmentID: "missing", DesiredState: "running"}, nil, 400)
+	call(t, srv, "POST", "/admin/api/devices", adminDeviceInput{Name: "Mac", TunnelID: v.ID, DesiredState: "running"}, &d, 201)
+	call(t, srv, "POST", "/admin/api/devices", adminDeviceInput{Name: "Mac", TunnelID: "missing", DesiredState: "running"}, nil, 400)
 
 	info, err := os.Stat(path)
 	if err != nil || info.Mode().Perm() != 0o600 {

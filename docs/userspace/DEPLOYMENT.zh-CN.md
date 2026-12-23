@@ -1,6 +1,6 @@
 # MPTCP Userspace v1.1.1 部署、升级与回滚
 
-> 2.0 使用一条共享隧道，配置和升级步骤见 [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md)。本文其余的 Profile / Bundle 内容只适用于 1.x。
+> 2.0 使用一条共享隧道，部署顺序见 [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md)，Provision 见 [PROVISIONING.md](PROVISIONING.md)。
 
 本文面向生产环境的 **v1.1.1 / MPX/4 Protocol Version 4 Stable**。
 
@@ -133,13 +133,12 @@ Provisioning 建议只监听 loopback，再通过 nginx/Caddy 提供 HTTPS。
 
 - `mpx-provision`；
 - systemd unit / env；
-- `profiles.json`；
-- `bundles.json`；
+- `tunnels.json`；
 - `devices.json`；
 - admin password；
 - reverse proxy 配置。
 
-公网 `/v1/config/` 与 `/v1/bundle/` 使用 opaque `v/n/d` envelope。它隐藏响应明文，但**完整 URL 仍是 bearer credential**，不能替代 HTTPS。
+公网 `/v1/tunnel/`、`/v1/landing/`、`/v1/exit/` 使用 opaque `v/n/d` envelope。它隐藏响应明文，但**完整 URL 仍是 bearer credential**，不能替代 HTTPS。
 
 Device Control 使用 Client 主动 long poll，不需要 Client 有公网 IP。反向代理 upstream write/read timeout 应覆盖 long poll，建议留到 35–60 秒级别，不要记录 Authorization header 或敏感 body。
 
@@ -147,11 +146,10 @@ Device Control 使用 Client 主动 long poll，不需要 Client 有公网 IP。
 
 MPTCP Desk 支持：
 
-- 本地 Profile；
-- 远端 Profile/Bundle；
-- parallel Bundle；
+- 共享隧道，每个落地一个本地端口；
+- 两个同步地址（隧道、落地）或导入配置文件；
 - LKG；
-- Profile 自动重连；
+- 自动重连；
 - 后台常驻；
 - Sparkle 更新；
 - 可选远程设备管理。

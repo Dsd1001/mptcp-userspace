@@ -34,8 +34,8 @@ func TestTunnelConfigRoundTripAndRejections(t *testing.T) {
 			t.Errorf("%s accepted", name)
 		}
 	}
-	if _, err := decodeConfig([]byte(`{"schema_version":1,"listen_tcp":"0.0.0.0:8849"}`)); err == nil || !strings.Contains(err.Error(), "2.0") {
-		t.Fatalf("1.x config error=%v", err)
+	if _, err := decodeConfig([]byte(`{"schema_version":1,"listen_tcp":"0.0.0.0:8849"}`)); err == nil || !strings.Contains(err.Error(), "schema_version=2") {
+		t.Fatalf("foreign config error=%v", err)
 	}
 }
 

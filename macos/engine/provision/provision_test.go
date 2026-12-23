@@ -27,3 +27,28 @@ func TestFetch(t *testing.T) {
 		t.Fatalf("offline error: %v", err)
 	}
 }
+
+func TestFetchTunnel(t *testing.T) {
+	a, b := provisiontest.New(t), provisiontest.New(t)
+	ctx := context.Background()
+	tunnel := map[string]any{"schema_version": 4, "kind": "tunnel", "id": "x", "name": "n", "tunnel": map[string]int{"r": 1}}
+	landings := map[string]any{"schema_version": 4, "kind": "landings", "id": "x", "name": "n", "landings": map[string]int{"l": 2}}
+	a.Set(tunnel)
+	b.Set(landings)
+	got, err := provision.FetchTunnel(ctx, a.URL, b.URL)
+	if err != nil || string(got) != `{"schema_version":4,"kind":"tunnel","id":"x","name":"n","tunnel":{"r":1},"landings":{"l":2}}` {
+		t.Fatalf("%s %v", got, err)
+	}
+	if _, err = provision.FetchTunnel(ctx, b.URL, a.URL); err == nil {
+		t.Fatal("swapped URLs accepted")
+	}
+	landings["id"] = "y"
+	b.Set(landings)
+	if _, err = provision.FetchTunnel(ctx, a.URL, b.URL); err == nil {
+		t.Fatal("two different tunnels accepted")
+	}
+	b.Set(nil)
+	if _, err = provision.FetchTunnel(ctx, a.URL, b.URL); err == nil {
+		t.Fatal("missing landings accepted")
+	}
+}

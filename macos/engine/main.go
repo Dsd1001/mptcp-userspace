@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"os/signal"
@@ -69,11 +70,12 @@ func emit(e Event) {
 	json.NewEncoder(os.Stdout).Encode(e)
 }
 
-// ManagedInput names a Provisioning URL. Entries optionally limits which local
+// ManagedInput names the two Provisioning URLs. Entries optionally limits which local
 // entries are opened.
 type ManagedInput struct {
-	URL     string   `json:"url"`
-	Entries []string `json:"entries,omitempty"`
+	TunnelURL  string   `json:"tunnel_url"`
+	LandingURL string   `json:"landing_url"`
+	Entries    []string `json:"entries,omitempty"`
 }
 
 func readManagedInput(data []byte) (ManagedInput, error) {
@@ -81,12 +83,17 @@ func readManagedInput(data []byte) (ManagedInput, error) {
 	if err := multipath.DecodeStrictJSON(data, &in); err != nil {
 		return in, err
 	}
-	_, err := provision.ValidateURL(in.URL)
-	return in, err
+	if _, err := provision.ValidateURL(in.TunnelURL); err != nil {
+		return in, fmt.Errorf("tunnel_url：%w", err)
+	}
+	if _, err := provision.ValidateURL(in.LandingURL); err != nil {
+		return in, fmt.Errorf("landing_url：%w", err)
+	}
+	return in, nil
 }
 
 func fetchManaged(ctx context.Context, m ManagedInput) (TunnelConfig, error) {
-	data, err := provision.Fetch(ctx, m.URL)
+	data, err := provision.FetchTunnel(ctx, m.TunnelURL, m.LandingURL)
 	if err != nil {
 		return TunnelConfig{}, err
 	}

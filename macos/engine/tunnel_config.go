@@ -79,7 +79,7 @@ func readTunnel(data []byte) (TunnelConfig, error) {
 		return c, fmt.Errorf("配置不是有效的 JSON：%w", err)
 	}
 	if header.SchemaVersion != tunnelSchema || header.Kind != tunnelKind {
-		return c, errors.New("2.0 只接受隧道配置（schema_version=4、kind=tunnel），1.x 的 Profile/Bundle 需要重新配置")
+		return c, errors.New("不是隧道配置（需要 schema_version=4、kind=tunnel）")
 	}
 	if err := multipath.DecodeStrictJSON(data, &c); err != nil {
 		return c, err

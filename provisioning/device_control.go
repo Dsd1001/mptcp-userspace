@@ -25,8 +25,8 @@ type deviceObserved struct {
 	Running           bool              `json:"running"`
 	Status            string            `json:"status,omitempty"`
 	ConfigRevision    string            `json:"config_revision,omitempty"`
-	BundleID          string            `json:"bundle_id,omitempty"`
-	ProfileStatus     map[string]string `json:"profile_status,omitempty"`
+	TunnelID          string            `json:"tunnel_id,omitempty"`
+	LandingStatus     map[string]string `json:"landing_status,omitempty"`
 	UpdateStatus      string            `json:"update_status,omitempty"`
 	LastError         string            `json:"last_error,omitempty"`
 	RestartGeneration uint64            `json:"restart_generation,omitempty"`
@@ -52,8 +52,7 @@ type deviceRecord struct {
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
 	LastSeen          *time.Time     `json:"last_seen,omitempty"`
-	AssignmentType    string         `json:"assignment_type,omitempty"`
-	AssignmentID      string         `json:"assignment_id,omitempty"`
+	TunnelID          string         `json:"tunnel_id,omitempty"`
 	DesiredState      string         `json:"desired_state"`
 	RestartGeneration uint64         `json:"restart_generation,omitempty"`
 	SyncGeneration    uint64         `json:"sync_generation,omitempty"`
@@ -72,8 +71,7 @@ type adminDevice struct {
 	CreatedAt         time.Time      `json:"created_at"`
 	UpdatedAt         time.Time      `json:"updated_at"`
 	LastSeen          *time.Time     `json:"last_seen,omitempty"`
-	AssignmentType    string         `json:"assignment_type,omitempty"`
-	AssignmentID      string         `json:"assignment_id,omitempty"`
+	TunnelID          string         `json:"tunnel_id,omitempty"`
 	DesiredState      string         `json:"desired_state"`
 	RestartGeneration uint64         `json:"restart_generation,omitempty"`
 	SyncGeneration    uint64         `json:"sync_generation,omitempty"`
@@ -86,10 +84,9 @@ type adminDevice struct {
 }
 
 type adminDeviceInput struct {
-	Name           string `json:"name"`
-	AssignmentType string `json:"assignment_type,omitempty"`
-	AssignmentID   string `json:"assignment_id,omitempty"`
-	DesiredState   string `json:"desired_state"`
+	Name         string `json:"name"`
+	TunnelID     string `json:"tunnel_id,omitempty"`
+	DesiredState string `json:"desired_state"`
 }
 
 type devicePairInput struct {
@@ -108,9 +105,9 @@ type devicePairResponse struct {
 type deviceControl struct {
 	Revision          uint64    `json:"revision"`
 	DesiredState      string    `json:"desired_state"`
-	AssignmentType    string    `json:"assignment_type,omitempty"`
-	AssignmentID      string    `json:"assignment_id,omitempty"`
-	ProvisioningURL   string    `json:"provisioning_url,omitempty"`
+	TunnelID          string    `json:"tunnel_id,omitempty"`
+	TunnelURL         string    `json:"tunnel_url,omitempty"`
+	LandingURL        string    `json:"landing_url,omitempty"`
 	RestartGeneration uint64    `json:"restart_generation,omitempty"`
 	SyncGeneration    uint64    `json:"sync_generation,omitempty"`
 	UpdateGeneration  uint64    `json:"update_generation,omitempty"`
@@ -255,33 +252,14 @@ func validateDesiredState(value string) error {
 	return nil
 }
 
-func (a *app) validateDeviceAssignment(kind, id string) error {
-	kind, id = strings.TrimSpace(kind), strings.TrimSpace(id)
-	if kind == "" && id == "" {
-		return nil
+func (a *app) validateDeviceTunnel(id string) error {
+	if _, ok := a.tunnels.get(id); id != "" && !ok {
+		return errors.New("assigned tunnel does not exist")
 	}
-	if kind == "profile" {
-		if _, ok := a.store.get(id); !ok {
-			return errors.New("assigned Profile does not exist")
-		}
-		return nil
-	}
-	if kind == "bundle" {
-		if _, ok := a.bundles.get(id); !ok {
-			return errors.New("assigned Bundle does not exist")
-		}
-		return nil
-	}
-	if kind == "tunnel" {
-		if _, ok := a.tunnels.get(id); !ok {
-			return errors.New("assigned tunnel does not exist")
-		}
-		return nil
-	}
-	return errors.New("assignment_type must be tunnel, profile, bundle or empty")
+	return nil
 }
 
-func (s *deviceStore) create(name, assignmentType, assignmentID, desiredState string) (adminDevice, error) {
+func (s *deviceStore) create(name, tunnelID, desiredState string) (adminDevice, error) {
 	name = strings.TrimSpace(name)
 	if name == "" || len(name) > 120 {
 		return adminDevice{}, errors.New("device name must be 1-120 characters")
@@ -301,8 +279,8 @@ func (s *deviceStore) create(name, assignmentType, assignmentID, desiredState st
 	expires := now.Add(devicePairingTTL)
 	rec := deviceRecord{
 		ID: id, Name: name, PairingHash: pairingHash(code), PairingExpiresAt: &expires,
-		Revision: 1, CreatedAt: now, UpdatedAt: now, AssignmentType: assignmentType,
-		AssignmentID: assignmentID, DesiredState: desiredState,
+		Revision: 1, CreatedAt: now, UpdatedAt: now,
+		TunnelID: tunnelID, DesiredState: desiredState,
 	}
 	appendDeviceAudit(&rec, "admin", "device_created", "")
 	s.mu.Lock()
@@ -322,7 +300,7 @@ func deviceAdminView(rec deviceRecord) adminDevice {
 	return adminDevice{
 		ID: rec.ID, Name: rec.Name, Revoked: rec.Revoked, Paired: rec.SecretHash != "" && !rec.Revoked,
 		Revision: rec.Revision, CreatedAt: rec.CreatedAt, UpdatedAt: rec.UpdatedAt, LastSeen: rec.LastSeen,
-		AssignmentType: rec.AssignmentType, AssignmentID: rec.AssignmentID, DesiredState: rec.DesiredState,
+		TunnelID: rec.TunnelID, DesiredState: rec.DesiredState,
 		RestartGeneration: rec.RestartGeneration, SyncGeneration: rec.SyncGeneration, UpdateGeneration: rec.UpdateGeneration,
 		DesiredVersion: rec.DesiredVersion, Observed: rec.Observed, Audit: audit,
 		PairingExpiresAt: rec.PairingExpiresAt,
@@ -366,15 +344,14 @@ func (s *deviceStore) update(id string, in adminDeviceInput) (adminDevice, error
 	if !ok {
 		return adminDevice{}, os.ErrNotExist
 	}
-	changed := rec.Name != name || rec.AssignmentType != in.AssignmentType || rec.AssignmentID != in.AssignmentID || rec.DesiredState != in.DesiredState
+	changed := rec.Name != name || rec.TunnelID != in.TunnelID || rec.DesiredState != in.DesiredState
 	rec.Name = name
-	rec.AssignmentType = in.AssignmentType
-	rec.AssignmentID = in.AssignmentID
+	rec.TunnelID = in.TunnelID
 	rec.DesiredState = in.DesiredState
 	if changed {
 		rec.Revision++
 		rec.UpdatedAt = time.Now().UTC()
-		appendDeviceAudit(&rec, "admin", "desired_state_updated", fmt.Sprintf("state=%s assignment=%s:%s", rec.DesiredState, rec.AssignmentType, rec.AssignmentID))
+		appendDeviceAudit(&rec, "admin", "desired_state_updated", fmt.Sprintf("state=%s tunnel=%s", rec.DesiredState, rec.TunnelID))
 	}
 	if err := s.saveRecordLocked(rec); err != nil {
 		return adminDevice{}, err
@@ -603,40 +580,16 @@ func deviceCredentials(r *http.Request) (string, string) {
 	return id, strings.TrimSpace(strings.TrimPrefix(auth, "Bearer "))
 }
 
-func (a *app) assignmentURL(r *http.Request, rec deviceRecord) string {
-	switch rec.AssignmentType {
-	case "profile":
-		if p, ok := a.store.get(rec.AssignmentID); ok {
-			path := "/v1/config/" + p.Token
-			if p.APIAlias != "" {
-				path = "/v1/config/" + p.APIAlias + "/" + p.Token
-			}
-			return a.baseURL(r) + path
-		}
-	case "bundle":
-		if b, ok := a.bundles.get(rec.AssignmentID); ok {
-			path := "/v1/bundle/" + b.Token
-			if b.APIAlias != "" {
-				path = "/v1/bundle/" + b.APIAlias + "/" + b.Token
-			}
-			return a.baseURL(r) + path
-		}
-	case "tunnel":
-		if t, ok := a.tunnels.get(rec.AssignmentID); ok {
-			return a.tunnelURL(r, t)
-		}
-	}
-	return ""
-}
-
 func (a *app) deviceControlView(r *http.Request, rec deviceRecord) deviceControl {
-	return deviceControl{
-		Revision: rec.Revision, DesiredState: rec.DesiredState,
-		AssignmentType: rec.AssignmentType, AssignmentID: rec.AssignmentID,
-		ProvisioningURL:   a.assignmentURL(r, rec),
+	c := deviceControl{
+		Revision: rec.Revision, DesiredState: rec.DesiredState, TunnelID: rec.TunnelID,
 		RestartGeneration: rec.RestartGeneration, SyncGeneration: rec.SyncGeneration, UpdateGeneration: rec.UpdateGeneration,
 		DesiredVersion: rec.DesiredVersion, ServerTime: time.Now().UTC(),
 	}
+	if t, ok := a.tunnels.get(rec.TunnelID); ok {
+		c.TunnelURL, c.LandingURL = a.tunnelURL(r, t, docTunnel), a.tunnelURL(r, t, docLanding)
+	}
+	return c
 }
 
 func (a *app) adminDevices(w http.ResponseWriter, r *http.Request) {
@@ -652,11 +605,11 @@ func (a *app) adminDevices(w http.ResponseWriter, r *http.Request) {
 		if in.DesiredState == "" {
 			in.DesiredState = "stopped"
 		}
-		if err := a.validateDeviceAssignment(in.AssignmentType, in.AssignmentID); err != nil {
+		if err := a.validateDeviceTunnel(in.TunnelID); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		out, err := a.devices.create(in.Name, in.AssignmentType, in.AssignmentID, in.DesiredState)
+		out, err := a.devices.create(in.Name, in.TunnelID, in.DesiredState)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
@@ -729,7 +682,7 @@ func (a *app) adminDeviceByID(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if err := a.validateDeviceAssignment(in.AssignmentType, in.AssignmentID); err != nil {
+		if err := a.validateDeviceTunnel(in.TunnelID); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
@@ -828,7 +781,7 @@ func (a *app) deviceReport(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	if len(observed.AppVersion) > 64 || len(observed.Status) > 200 || len(observed.ConfigRevision) > 160 || len(observed.BundleID) > 128 || len(observed.UpdateStatus) > 200 || len(observed.LastError) > 500 || len(observed.ProfileStatus) > 64 {
+	if len(observed.AppVersion) > 64 || len(observed.Status) > 200 || len(observed.ConfigRevision) > 160 || len(observed.TunnelID) > 128 || len(observed.UpdateStatus) > 200 || len(observed.LastError) > 500 || len(observed.LandingStatus) > 64 {
 		http.Error(w, "device report too large", http.StatusBadRequest)
 		return
 	}

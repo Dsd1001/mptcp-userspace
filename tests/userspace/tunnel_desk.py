@@ -52,7 +52,7 @@ base, password = f"http://127.0.0.1:{ports[0]}", secrets.token_hex(8)
 children = []
 try:
     children.append(subprocess.Popen([str(work / "provision")], stdout=open(work / "provision.log", "wb"), stderr=subprocess.STDOUT, env={
-        **os.environ, "MPX_PROVISION_LISTEN": f"127.0.0.1:{ports[0]}", "MPX_PROVISION_ADMIN_PASSWORD": password, "MPX_PROVISION_DATA": str(work / "data/profiles.json")}))
+        **os.environ, "MPX_PROVISION_LISTEN": f"127.0.0.1:{ports[0]}", "MPX_PROVISION_ADMIN_PASSWORD": password, "MPX_PROVISION_DATA_DIR": str(work / "data")}))
     for attempt in range(50):
         try:
             api(base, password, "GET", "/admin/api/tunnels")
@@ -96,7 +96,7 @@ asyncio.run(main())
     entries = [{"route": l["route"], "name": l["name"], "listen_port": ports[5 + i]} for i, l in enumerate(tunnel["landings"])]
     imported = {"schema_version": 4, "kind": "tunnel", "name": "导入", "tunnel": tunnel["tunnel"], "landings": {"entries": entries}}
     harness_input = work / "input.json"
-    harness_input.write_text(json.dumps({"url": tunnel["client_url"], "imported": json.dumps(imported), "move": [sys.executable, __file__, "move", str(state)]}))
+    harness_input.write_text(json.dumps({"tunnel_url": tunnel["tunnel_url"], "landing_url": tunnel["landing_url"], "imported": json.dumps(imported), "move": [sys.executable, __file__, "move", str(state)]}))
     result = subprocess.run([str(work / "mptcp-tunnel-harness"), str(output), str(harness_input)], timeout=120, env={**os.environ, "MPTCP_DESK_ENGINE": str(work / "engine")})
     print("output:", output)
     sys.exit(result.returncode)

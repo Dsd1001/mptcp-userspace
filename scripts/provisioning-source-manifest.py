@@ -3,7 +3,7 @@ from __future__ import annotations
 import argparse,gzip,hashlib,io,json,pathlib,re,tarfile
 ROOT=pathlib.Path(__file__).resolve().parents[1]
 FILES=(
-'provisioning/VERSION','provisioning/go.mod','provisioning/main.go','provisioning/main_test.go','provisioning/Dockerfile','provisioning/docker-compose.example.yml','provisioning/.dockerignore','provisioning/.gitignore','provisioning/web/index.html','scripts/build-provisioning.sh','scripts/provisioning-source-manifest.py','docs/userspace/PROVISIONING.md')
+'provisioning/VERSION','provisioning/go.mod','provisioning/main.go','provisioning/main_test.go','provisioning/tunnels.go','provisioning/tunnels_test.go','provisioning/device_control.go','provisioning/device_control_test.go','provisioning/Dockerfile','provisioning/docker-compose.example.yml','provisioning/.dockerignore','provisioning/.gitignore','provisioning/web/index.html','scripts/build-provisioning.sh','scripts/provisioning-source-manifest.py','docs/userspace/PROVISIONING.md')
 def sha(b): return hashlib.sha256(b).hexdigest()
 def collect():
  out={}

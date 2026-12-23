@@ -36,11 +36,11 @@ Do not blindly apply the same congestion controller to every host. See [Network 
 
 | Component | Purpose |
 | --- | --- |
-| **MPTCP Desk** | macOS and Windows GUI clients sharing the MPX/4 Userspace engine. Windows is userspace-only; both provide local/managed profiles, diagnostics, background recovery, updates and optional remote device control. |
+| **MPTCP Desk** | macOS and Windows GUI clients sharing the MPX/4 Userspace engine. Windows is userspace-only; both provide a shared tunnel with managed configuration, diagnostics, background recovery, updates and optional remote device control. |
 | **Linux Client** | Headless client using the same MPX/4 engine as MPTCP Desk. |
 | **Relay** | Opaque TCP forwarder between Client and Landing. It is not an MPX endpoint and does not need the Transport Key. |
 | **Landing** | MPX/4 server endpoint. Terminates Carrier Sessions and forwards Streams to the configured backend. |
-| **Provisioning** | Optional HTTPS configuration and remote-control service for Profiles, Bundles and managed devices. |
+| **Provisioning** | Optional HTTPS configuration and remote-control service for tunnels, landings and managed devices. |
 
 ## What's new in v1.1.2
 

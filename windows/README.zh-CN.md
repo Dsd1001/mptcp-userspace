@@ -29,7 +29,7 @@ MPTCP Desk for Windows
 - TCP、UDP；
 - 1–8 Relay；
 - 共享隧道，每个落地一个本地端口，可单独停用；
-- Provision 设备同步地址或导入配置文件，运行中每分钟检查更新；
+- Provision 的隧道同步地址和落地同步地址，或导入配置文件，运行中每分钟检查更新；
 - Last Known Good；
 - 路径 RTT/Goodput/queue/outstanding/role 诊断；
 - Stream/Window/Credit 资源诊断；

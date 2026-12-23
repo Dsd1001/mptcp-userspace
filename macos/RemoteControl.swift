@@ -30,9 +30,8 @@ struct RemotePairResponse: Decodable {
 struct RemoteDesiredState: Decodable {
     var revision: UInt64
     var desired_state: String
-    var assignment_type: String?
-    var assignment_id: String?
-    var provisioning_url: String?
+    var tunnel_url: String?
+    var landing_url: String?
     var restart_generation: UInt64?
     var sync_generation: UInt64?
     var update_generation: UInt64?
@@ -44,8 +43,8 @@ struct RemoteDeviceReport: Encodable {
     var running: Bool
     var status: String
     var config_revision: String
-    var bundle_id: String
-    var profile_status: [String:String]
+    var tunnel_id: String
+    var landing_status: [String:String]
     var update_status: String
     var last_error: String
     var restart_generation: UInt64
@@ -373,9 +372,10 @@ extension Model {
             }
         }
 
-        if let endpoint = desired.provisioning_url, !endpoint.isEmpty, endpoint != provisioningURL {
+        if let tunnel = desired.tunnel_url, let landing = desired.landing_url, !tunnel.isEmpty, !landing.isEmpty,
+           ProvisioningURLs(tunnel_url: tunnel, landing_url: landing) != provisioningURLs {
             do {
-                try applyRemoteAssignedProvisioningURL(endpoint)
+                try applyRemoteAssignedURLs(tunnel: tunnel, landing: landing)
             } catch {
                 problem = "远程配置分配失败：" + error.localizedDescription
             }
@@ -445,8 +445,8 @@ extension Model {
             running: running,
             status: status,
             config_revision: config?.revision ?? "",
-            bundle_id: config?.id ?? "",
-            profile_status: landings,
+            tunnel_id: config?.id ?? "",
+            landing_status: landings,
             update_status: AppUpdater.shared.status,
             last_error: problem ?? "",
             restart_generation: remoteRestartGeneration,

@@ -28,9 +28,8 @@ type remotePairResponse struct {
 type remoteDesiredState struct {
 	Revision          uint64 `json:"revision"`
 	DesiredState      string `json:"desired_state"`
-	AssignmentType    string `json:"assignment_type,omitempty"`
-	AssignmentID      string `json:"assignment_id,omitempty"`
-	ProvisioningURL   string `json:"provisioning_url,omitempty"`
+	TunnelURL         string `json:"tunnel_url,omitempty"`
+	LandingURL        string `json:"landing_url,omitempty"`
 	RestartGeneration uint64 `json:"restart_generation,omitempty"`
 	SyncGeneration    uint64 `json:"sync_generation,omitempty"`
 	UpdateGeneration  uint64 `json:"update_generation,omitempty"`
@@ -42,8 +41,8 @@ type remoteDeviceReport struct {
 	Running           bool              `json:"running"`
 	Status            string            `json:"status"`
 	ConfigRevision    string            `json:"config_revision"`
-	BundleID          string            `json:"bundle_id"`
-	ProfileStatus     map[string]string `json:"profile_status"`
+	TunnelID          string            `json:"tunnel_id"`
+	LandingStatus     map[string]string `json:"landing_status"`
 	UpdateStatus      string            `json:"update_status"`
 	LastError         string            `json:"last_error"`
 	RestartGeneration uint64            `json:"restart_generation"`
@@ -406,13 +405,12 @@ func (a *App) applyRemoteDesired(desired remoteDesiredState) {
 	_ = saveSettings(a.settings)
 	a.mu.Unlock()
 
-	if strings.TrimSpace(desired.ProvisioningURL) != "" {
-		current := ""
+	if desired.TunnelURL != "" && desired.LandingURL != "" {
 		a.mu.Lock()
-		current, _ = unprotectString(a.settings.ProvisioningCipher)
+		current := parseProvisioningURLs(a.endpointLocked())
 		a.mu.Unlock()
-		if current != desired.ProvisioningURL {
-			if err := a.SetProvisioningURL(desired.ProvisioningURL); err != nil {
+		if current != (provisioningURLs{Tunnel: desired.TunnelURL, Landing: desired.LandingURL}) {
+			if err := a.SetProvisioningURLs(desired.TunnelURL, desired.LandingURL); err != nil {
 				a.setProblem("远程配置分配失败：" + err.Error())
 			} else {
 				syncRequested = true
@@ -450,16 +448,16 @@ func (a *App) applyRemoteDesired(desired remoteDesiredState) {
 func (a *App) remoteReport(base *url.URL, credential remoteCredential) error {
 	a.mu.Lock()
 	revision, id := "", ""
-	profiles := map[string]string{}
+	landings := map[string]string{}
 	if a.saved != nil {
 		revision, id = a.saved.Config.revision(), a.saved.Config.ID
 	}
 	for _, e := range a.state.Event.Entries {
-		profiles[e.Name] = "运行中"
+		landings[e.Name] = "运行中"
 		if !a.state.Running {
-			profiles[e.Name] = a.state.Status
+			landings[e.Name] = a.state.Status
 		} else if e.LastError != "" {
-			profiles[e.Name] = e.LastError
+			landings[e.Name] = e.LastError
 		}
 	}
 	report := remoteDeviceReport{
@@ -467,8 +465,8 @@ func (a *App) remoteReport(base *url.URL, credential remoteCredential) error {
 		Running:           a.state.Running,
 		Status:            a.state.Status,
 		ConfigRevision:    revision,
-		BundleID:          id,
-		ProfileStatus:     profiles,
+		TunnelID:          id,
+		LandingStatus:     landings,
 		UpdateStatus:      a.state.Update.Status,
 		LastError:         a.state.Problem,
 		RestartGeneration: a.settings.RemoteRestartGeneration,

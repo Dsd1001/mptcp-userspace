@@ -42,7 +42,7 @@ MPTCP Desk / Linux Client
 | **Linux Client** | 无 GUI Client，与 MPTCP Desk 共用同一套 MPX/4 Go Engine。 |
 | **Relay** | Client 与 Landing 之间的普通 TCP 转发节点，不是 MPX 端点，不持有 Transport Key。 |
 | **Landing** | MPX/4 Server 端点，终止 Carrier Session，并把 Stream 转发给 backend。 |
-| **Provisioning** | 可选的 HTTPS 配置和远程管理服务，管理 Profile、Bundle 与设备。 |
+| **Provisioning** | 可选的 HTTPS 配置和远程管理服务，管理隧道、落地与设备。 |
 
 ## v1.1.2 的核心变化
 

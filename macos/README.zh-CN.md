@@ -11,13 +11,13 @@ Capability Rev:    8
 
 ## 配置来源
 
-填写 Provision「隧道」页的设备同步地址，或导入配置文件（`tunnel.example.json`）。一台 Mac 只建立一条隧道，
+填写 Provision「隧道」页的隧道同步地址和落地同步地址，或导入配置文件（`tunnel.example.json`）。一台 Mac 只建立一条隧道，
 每个落地对应一个 `127.0.0.1` 端口，可以在首页单独停用。整体设计见 `docs/userspace/TUNNEL-2.0.0.zh-CN.md`。
 
 同步地址、导入的配置和远程管理凭据保存在钥匙串，不写入偏好设置或日志。上次同步的配置以加密形式缓存，Provision
 不可用时仍可启动。运行中每分钟检查一次更新：落地变化只影响该落地，隧道变化会重连一次。
 
-最多 8 台 Relay。2.0 不能使用 1.x 的 Profile / Bundle。
+最多 8 台 Relay。
 
 ## Scheduler
 

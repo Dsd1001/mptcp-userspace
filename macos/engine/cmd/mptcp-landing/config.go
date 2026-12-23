@@ -95,7 +95,7 @@ func (r Route) label() string {
 
 func (c Config) validate() error {
 	if c.SchemaVersion != configSchema {
-		return errors.New("2.0 Landing 只接受 schema_version=2 的隧道配置；1.x 配置需要重新填写目的地")
+		return errors.New("只接受 schema_version=2 的隧道 Landing 配置")
 	}
 	if c.MaxSessions < 1 || c.MaxSessions > multipath.MaxServerSessions {
 		return fmt.Errorf("max_sessions 必须为 1..%d", multipath.MaxServerSessions)

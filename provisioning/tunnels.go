@@ -21,7 +21,8 @@ import (
 
 // A tunnel is the 2.0 configuration. It has two parts with their own revision:
 // the tunnel itself (Relays, key, scheduler) and the landings behind its exit.
-// Clients receive names and local ports; only the exit receives destinations.
+// Clients fetch each part from its own URL and receive only names and local
+// ports; the exit receives the destinations.
 
 const (
 	maxTunnels  = 64
@@ -48,7 +49,9 @@ type tunnelRecord struct {
 	ID              string     `json:"id"`
 	Name            string     `json:"name"`
 	Token           string     `json:"token"`
+	LandingToken    string     `json:"landing_token"`
 	ExitToken       string     `json:"exit_token"`
+	APIAlias        string     `json:"api_alias,omitempty"`
 	TunnelRevision  uint64     `json:"tunnel_revision"`
 	LandingRevision uint64     `json:"landing_revision"`
 	UpdatedAt       time.Time  `json:"updated_at"`
@@ -57,8 +60,9 @@ type tunnelRecord struct {
 }
 
 type tunnelInput struct {
-	Name   string     `json:"name"`
-	Tunnel tunnelPart `json:"tunnel"`
+	Name     string     `json:"name"`
+	APIAlias *string    `json:"api_alias,omitempty"`
+	Tunnel   tunnelPart `json:"tunnel"`
 }
 
 type landingInput struct {
@@ -81,7 +85,9 @@ type adminTunnel struct {
 	TunnelRevision  uint64     `json:"tunnel_revision"`
 	LandingRevision uint64     `json:"landing_revision"`
 	UpdatedAt       time.Time  `json:"updated_at"`
-	ClientURL       string     `json:"client_url"`
+	APIAlias        string     `json:"api_alias"`
+	TunnelURL       string     `json:"tunnel_url"`
+	LandingURL      string     `json:"landing_url"`
 	ExitURL         string     `json:"exit_url"`
 	ExitRevision    string     `json:"exit_revision"`
 	ExitSeen        *exitSeen  `json:"exit_seen,omitempty"`
@@ -106,13 +112,15 @@ type clientLandings struct {
 	Entries  []clientEntry `json:"entries"`
 }
 
+// clientPayload is one of two documents: kind "tunnel" or kind "landings". The
+// shared id lets a client notice two URLs that do not belong together.
 type clientPayload struct {
-	SchemaVersion int            `json:"schema_version"`
-	Kind          string         `json:"kind"`
-	ID            string         `json:"id"`
-	Name          string         `json:"name"`
-	Tunnel        clientTunnel   `json:"tunnel"`
-	Landings      clientLandings `json:"landings"`
+	SchemaVersion int             `json:"schema_version"`
+	Kind          string          `json:"kind"`
+	ID            string          `json:"id"`
+	Name          string          `json:"name"`
+	Tunnel        *clientTunnel   `json:"tunnel,omitempty"`
+	Landings      *clientLandings `json:"landings,omitempty"`
 }
 
 type exitRoute struct {
@@ -130,10 +138,14 @@ type exitPayload struct {
 	Routes        []exitRoute `json:"routes"`
 }
 
-func (r tunnelRecord) client() clientPayload {
-	p := clientPayload{SchemaVersion: 4, Kind: "tunnel", ID: r.ID, Name: r.Name,
-		Tunnel:   clientTunnel{Revision: fmt.Sprintf("t%d", r.TunnelRevision), tunnelPart: r.Tunnel},
-		Landings: clientLandings{Revision: fmt.Sprintf("l%d", r.LandingRevision), Entries: []clientEntry{}}}
+func (r tunnelRecord) clientTunnel() clientPayload {
+	return clientPayload{SchemaVersion: 4, Kind: "tunnel", ID: r.ID, Name: r.Name,
+		Tunnel: &clientTunnel{Revision: fmt.Sprintf("t%d", r.TunnelRevision), tunnelPart: r.Tunnel}}
+}
+
+func (r tunnelRecord) clientLandings() clientPayload {
+	p := clientPayload{SchemaVersion: 4, Kind: "landings", ID: r.ID, Name: r.Name,
+		Landings: &clientLandings{Revision: fmt.Sprintf("l%d", r.LandingRevision), Entries: []clientEntry{}}}
 	for _, l := range r.Landings {
 		if l.Enabled {
 			p.Landings.Entries = append(p.Landings.Entries, clientEntry{Route: l.Route, Name: l.Name, ListenPort: l.ListenPort, UDP: l.UDP})
@@ -303,10 +315,12 @@ func newTunnelStore(path string) (*tunnelStore, error) {
 	}
 	tokens := map[string]bool{}
 	for _, r := range rows {
-		if r.ID == "" || len(r.Token) != 64 || len(r.ExitToken) != 64 || tokens[r.Token] || tokens[r.ExitToken] || r.Token == r.ExitToken {
-			return nil, errors.New("tunnel file contains an invalid or repeated identity")
+		for _, token := range []string{r.Token, r.LandingToken, r.ExitToken} {
+			if r.ID == "" || len(token) != 64 || tokens[token] {
+				return nil, errors.New("tunnel file contains an invalid or repeated identity")
+			}
+			tokens[token] = true
 		}
-		tokens[r.Token], tokens[r.ExitToken] = true, true
 		if _, err = normalizeTunnel(r.Tunnel); err == nil {
 			err = r.validate()
 		}
@@ -382,15 +396,36 @@ func (s *tunnelStore) get(id string) (tunnelRecord, bool) {
 	return r, ok
 }
 
-func (s *tunnelStore) byToken(token string, exit bool) (tunnelRecord, bool) {
+// The three documents of a tunnel, by the first part of their URL.
+const (
+	docTunnel  = "tunnel"
+	docLanding = "landing"
+	docExit    = "exit"
+)
+
+func (r *tunnelRecord) token(doc string) *string {
+	switch doc {
+	case docLanding:
+		return &r.LandingToken
+	case docExit:
+		return &r.ExitToken
+	}
+	return &r.Token
+}
+
+// path is what follows /v1/{doc}/: the optional readable alias and the token.
+func (r tunnelRecord) path(doc string) string {
+	if r.APIAlias != "" && doc != docExit {
+		return r.APIAlias + "/" + *r.token(doc)
+	}
+	return *r.token(doc)
+}
+
+func (s *tunnelStore) byPath(doc, path string) (tunnelRecord, bool) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for _, r := range s.records {
-		have := r.Token
-		if exit {
-			have = r.ExitToken
-		}
-		if have == token {
+		if r.path(doc) == path {
 			return r, true
 		}
 	}
@@ -424,11 +459,15 @@ func (s *tunnelStore) create(in tunnelInput) (tunnelRecord, error) {
 	if r.ID, err = randomHex(8); err != nil {
 		return r, err
 	}
-	if r.Token, err = randomHex(32); err != nil {
-		return r, err
+	if in.APIAlias != nil {
+		if r.APIAlias, err = normalizeAPIAlias(*in.APIAlias); err != nil {
+			return r, err
+		}
 	}
-	if r.ExitToken, err = randomHex(32); err != nil {
-		return r, err
+	for _, doc := range []string{docTunnel, docLanding, docExit} {
+		if *r.token(doc), err = randomHex(32); err != nil {
+			return r, err
+		}
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -462,7 +501,16 @@ func (s *tunnelStore) update(id string, in tunnelInput) (tunnelRecord, error) {
 	if err != nil {
 		return tunnelRecord{}, err
 	}
+	var alias string
+	if in.APIAlias != nil {
+		if alias, err = normalizeAPIAlias(*in.APIAlias); err != nil {
+			return tunnelRecord{}, err
+		}
+	}
 	return s.change(id, func(r *tunnelRecord) error {
+		if in.APIAlias != nil {
+			r.APIAlias = alias
+		}
 		if !reflect.DeepEqual(part, r.Tunnel) {
 			r.TunnelRevision++
 		}
@@ -471,17 +519,13 @@ func (s *tunnelStore) update(id string, in tunnelInput) (tunnelRecord, error) {
 	})
 }
 
-func (s *tunnelStore) rotate(id string, exit bool) (tunnelRecord, error) {
+func (s *tunnelStore) rotate(id, doc string) (tunnelRecord, error) {
 	token, err := randomHex(32)
 	if err != nil {
 		return tunnelRecord{}, err
 	}
 	return s.change(id, func(r *tunnelRecord) error {
-		if exit {
-			r.ExitToken = token
-		} else {
-			r.Token = token
-		}
+		*r.token(doc) = token
 		return nil
 	})
 }
@@ -555,40 +599,44 @@ func (s *tunnelStore) deleteLanding(id, route string) (tunnelRecord, error) {
 	})
 }
 
-func (a *app) tunnelURL(r *http.Request, rec tunnelRecord) string {
-	return a.baseURL(r) + "/v1/tunnel/" + rec.Token
+func (a *app) tunnelURL(r *http.Request, rec tunnelRecord, doc string) string {
+	return a.baseURL(r) + "/v1/" + doc + "/" + rec.path(doc)
 }
 
 func (a *app) adminTunnelView(r *http.Request, rec tunnelRecord) adminTunnel {
 	return adminTunnel{ID: rec.ID, Name: rec.Name, TunnelRevision: rec.TunnelRevision, LandingRevision: rec.LandingRevision, UpdatedAt: rec.UpdatedAt,
-		ClientURL: a.tunnelURL(r, rec), ExitURL: a.baseURL(r) + "/v1/exit/" + rec.ExitToken, ExitRevision: rec.exitRevision(), ExitSeen: a.tunnels.exitSeen(rec.ID),
+		APIAlias: rec.APIAlias, TunnelURL: a.tunnelURL(r, rec, docTunnel), LandingURL: a.tunnelURL(r, rec, docLanding), ExitURL: a.tunnelURL(r, rec, docExit), ExitRevision: rec.exitRevision(), ExitSeen: a.tunnels.exitSeen(rec.ID),
 		Tunnel: rec.Tunnel, Landings: rec.Landings}
 }
 
-// publicTunnel serves both parts to clients, and the destinations to the exit.
-func (a *app) publicTunnel(prefix string, exit bool) http.HandlerFunc {
+// publicTunnel serves one of the three documents of a tunnel.
+func (a *app) publicTunnel(doc string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 			return
 		}
-		token := strings.TrimPrefix(r.URL.Path, prefix)
-		if len(token) != 64 || a.tunnels == nil {
+		if a.tunnels == nil {
 			http.NotFound(w, r)
 			return
 		}
-		rec, ok := a.tunnels.byToken(token, exit)
+		rec, ok := a.tunnels.byPath(doc, strings.TrimPrefix(r.URL.Path, "/v1/"+doc+"/"))
 		if !ok {
 			http.NotFound(w, r)
 			return
 		}
-		var payload any = rec.client()
-		if exit {
+		var payload any
+		switch doc {
+		case docTunnel:
+			payload = rec.clientTunnel()
+		case docLanding:
+			payload = rec.clientLandings()
+		default:
 			payload = rec.exit()
 			a.tunnels.sawExit(rec.ID, rec.exitRevision())
 		}
 		w.Header().Set("Pragma", "no-cache")
-		if err := writeEncryptedJSON(w, http.StatusOK, token, payload); err != nil {
+		if err := writeEncryptedJSON(w, http.StatusOK, *rec.token(doc), payload); err != nil {
 			http.Error(w, "encrypt configuration", http.StatusInternalServerError)
 		}
 	}
@@ -643,8 +691,8 @@ func (a *app) adminTunnelByID(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
-	case len(rest) == 1 && (rest[0] == "rotate" || rest[0] == "rotate-exit") && r.Method == http.MethodPost:
-		rec, err = a.tunnels.rotate(id, rest[0] == "rotate-exit")
+	case len(rest) == 2 && rest[0] == "rotate" && (rest[1] == docTunnel || rest[1] == docLanding || rest[1] == docExit) && r.Method == http.MethodPost:
+		rec, err = a.tunnels.rotate(id, rest[1])
 	case len(rest) == 1 && rest[0] == "landings" && r.Method == http.MethodPost:
 		var in landingInput
 		if err = decodeJSON(r, &in); err == nil {

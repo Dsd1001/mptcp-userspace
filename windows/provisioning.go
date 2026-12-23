@@ -98,7 +98,48 @@ func decryptManagedEnvelope(data []byte, endpoint *url.URL) ([]byte, error) {
 	return plain, nil
 }
 
-func fetchTunnel(endpointRaw string) (tunnelConfig, error) {
+// provisioningURLs are the two addresses a device synchronises from.
+type provisioningURLs struct {
+	Tunnel  string `json:"tunnel_url"`
+	Landing string `json:"landing_url"`
+}
+
+// parseProvisioningURLs reads the stored form; anything else counts as none.
+func parseProvisioningURLs(stored string) provisioningURLs {
+	var u provisioningURLs
+	if json.Unmarshal([]byte(stored), &u) != nil || u.Tunnel == "" || u.Landing == "" {
+		return provisioningURLs{}
+	}
+	return u
+}
+
+// fetchTunnel joins the two documents. They must describe the same tunnel,
+// because the landings are routes of its exit.
+func fetchTunnel(u provisioningURLs) (tunnelConfig, error) {
+	c, err := fetchDocument("隧道", "tunnel", u.Tunnel)
+	if err != nil {
+		return c, err
+	}
+	l, err := fetchDocument("落地", "landings", u.Landing)
+	if err != nil {
+		return c, err
+	}
+	if c.ID != l.ID {
+		return c, errors.New("隧道和落地的同步地址不属于同一条隧道")
+	}
+	c.Landings = l.Landings
+	return c, nil
+}
+
+func fetchDocument(label, kind, endpoint string) (tunnelConfig, error) {
+	c, err := fetchEndpoint(kind, endpoint)
+	if err != nil {
+		err = fmt.Errorf("%s同步地址：%w", label, err)
+	}
+	return c, err
+}
+
+func fetchEndpoint(kind, endpointRaw string) (tunnelConfig, error) {
 	var none tunnelConfig
 	endpoint, err := validateProvisioningURL(endpointRaw)
 	if err != nil {
@@ -141,7 +182,7 @@ func fetchTunnel(endpointRaw string) (tunnelConfig, error) {
 		return none, errors.New("Provisioning 解密配置为空或超过 512 KiB")
 	}
 
-	return parseTunnel(payload)
+	return parseDocument(payload, kind)
 }
 
 func displayProvisioningEndpoint(raw string) string {

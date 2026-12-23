@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strings"
 	"time"
 )
 
@@ -50,14 +51,16 @@ type savedTunnel struct {
 	Config   tunnelConfig `json:"config"`
 }
 
-func parseTunnel(data []byte) (tunnelConfig, error) {
+func parseTunnel(data []byte) (tunnelConfig, error) { return parseDocument(data, "tunnel") }
+
+func parseDocument(data []byte, kind string) (tunnelConfig, error) {
 	var c tunnelConfig
 	d := json.NewDecoder(bytes.NewReader(data))
 	if err := d.Decode(&c); err != nil {
 		return c, errors.New("配置不是有效的 JSON")
 	}
-	if c.SchemaVersion != 4 || c.Kind != "tunnel" {
-		return c, errors.New("这是 1.x 的配置。2.0 需要使用 Provision「隧道」页的设备同步地址")
+	if c.SchemaVersion != 4 || c.Kind != kind {
+		return c, errors.New("不是所需的配置；如果用的是同步地址，请检查两个地址是否填反")
 	}
 	if c.Landings.Entries == nil {
 		c.Landings.Entries = []landingEntry{}
@@ -140,6 +143,15 @@ func (a *App) pushConfigLocked() error {
 	return nil
 }
 
+// endpointLocked is the stored pair of URLs, or empty.
+func (a *App) endpointLocked() string {
+	stored, _ := unprotectString(a.settings.ProvisioningCipher)
+	if parseProvisioningURLs(stored) == (provisioningURLs{}) {
+		return ""
+	}
+	return stored
+}
+
 func (a *App) loadTunnelLocked() {
 	text, err := unprotectString(a.settings.TunnelCipher)
 	if err != nil {
@@ -153,16 +165,16 @@ func (a *App) loadTunnelLocked() {
 	if json.Unmarshal([]byte(text), &saved) != nil || saved.Config.Kind != "tunnel" {
 		return
 	}
-	endpoint, _ := unprotectString(a.settings.ProvisioningCipher)
-	if saved.Endpoint != endpoint {
+	if saved.Endpoint != a.endpointLocked() {
 		return
 	}
 	a.saved, a.fromCache = &saved, true
 }
 
 func (a *App) refreshTunnelViewLocked() {
-	endpoint, _ := unprotectString(a.settings.ProvisioningCipher)
-	v := TunnelView{Configured: endpoint != "" || a.saved != nil, DisplayEndpoint: displayProvisioningEndpoint(endpoint), Status: "未配置", Entries: []EntryView{}}
+	endpoint := a.endpointLocked()
+	urls := parseProvisioningURLs(endpoint)
+	v := TunnelView{Configured: endpoint != "" || a.saved != nil, DisplayTunnelURL: displayProvisioningEndpoint(urls.Tunnel), DisplayLandingURL: displayProvisioningEndpoint(urls.Landing), Status: "未配置", Entries: []EntryView{}}
 	if endpoint != "" {
 		v.Status = "等待同步"
 	}
@@ -191,19 +203,39 @@ func (a *App) refreshTunnelViewLocked() {
 	a.state.Tunnel = v
 }
 
-func (a *App) SetProvisioningURL(raw string) error {
-	endpoint, err := validateProvisioningURL(raw)
-	if err != nil {
-		return err
-	}
-	cipher, err := protectString(endpoint.String())
-	if err != nil {
-		return err
-	}
+// SetProvisioningURLs stores the tunnel and landing URLs. An empty one keeps
+// the stored value, so either can be replaced alone.
+func (a *App) SetProvisioningURLs(tunnelURL, landingURL string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if previous, _ := unprotectString(a.settings.ProvisioningCipher); previous == endpoint.String() {
+	previous := a.endpointLocked()
+	urls := parseProvisioningURLs(previous)
+	for _, f := range []struct {
+		label, raw string
+		to         *string
+	}{{"隧道", tunnelURL, &urls.Tunnel}, {"落地", landingURL, &urls.Landing}} {
+		if strings.TrimSpace(f.raw) == "" {
+			if *f.to == "" {
+				return fmt.Errorf("还需要填写%s同步地址", f.label)
+			}
+			continue
+		}
+		u, err := validateProvisioningURL(f.raw)
+		if err != nil {
+			return fmt.Errorf("%s同步地址：%w", f.label, err)
+		}
+		*f.to = u.String()
+	}
+	data, err := json.Marshal(urls)
+	if err != nil {
+		return err
+	}
+	if string(data) == previous {
 		return nil
+	}
+	cipher, err := protectString(string(data))
+	if err != nil {
+		return err
 	}
 	next := a.settings
 	next.ProvisioningCipher = cipher
@@ -230,7 +262,7 @@ func (a *App) refreshLoop(ctx context.Context) {
 	defer ticker.Stop()
 	for first := true; ; first = false {
 		a.mu.Lock()
-		due := (first || a.state.Running || a.state.Busy) && a.settings.ProvisioningCipher != ""
+		due := (first || a.state.Running || a.state.Busy) && a.endpointLocked() != ""
 		a.mu.Unlock()
 		if due {
 			_ = a.sync(true)
@@ -250,19 +282,19 @@ func (a *App) sync(quiet bool) error {
 	a.syncMu.Lock()
 	defer a.syncMu.Unlock()
 	a.mu.Lock()
-	cipher := a.settings.ProvisioningCipher
+	cipher, endpoint := a.settings.ProvisioningCipher, a.endpointLocked()
 	if !quiet {
 		a.state.Tunnel.Status = "正在同步…"
 	}
 	a.mu.Unlock()
 	a.emitState()
-	endpoint, err := unprotectString(cipher)
-	if err == nil && endpoint == "" {
+	var err error
+	if endpoint == "" {
 		err = errors.New("还没有填写同步地址")
 	}
 	var c tunnelConfig
 	if err == nil {
-		c, err = fetchTunnel(endpoint)
+		c, err = fetchTunnel(parseProvisioningURLs(endpoint))
 	}
 	a.mu.Lock()
 	changed := a.saved == nil || !reflect.DeepEqual(a.saved.Config, c)

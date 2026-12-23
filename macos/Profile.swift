@@ -217,7 +217,7 @@ struct TunnelConfig: Codable, Equatable {
             throw ProfileError("配置不是有效的 JSON")
         }
         guard header.schema_version == 4, header.kind == "tunnel" else {
-            throw ProfileError("这是 1.x 的配置。2.0 需要使用 Provision「隧道」页的设备同步地址")
+            throw ProfileError("这不是隧道配置文件")
         }
         do { return try JSONDecoder().decode(TunnelConfig.self, from: data) }
         catch { throw ProfileError("隧道配置内容不完整") }
@@ -242,21 +242,22 @@ enum ImportedTunnelStore {
     }
     static func load() throws -> TunnelConfig? {
         guard let data = try KeychainBrokerClient.load(.userspaceTransport) else { return nil }
-        return try? TunnelConfig.parse(data) // 1.x kept a bare key here
+        return try? TunnelConfig.parse(data)
     }
     static func delete() throws { try KeychainBrokerClient.delete(.userspaceTransport) }
 }
 
-// Keeps the last response as received, still encrypted with the secret that is
-// part of the URL in the Keychain.
+// Keeps the last responses as received, still encrypted with the secrets that
+// are part of the URLs in the Keychain.
 enum TunnelCacheStore {
     private struct Record: Codable {
         var endpoint_fingerprint: String
         var fetched_at: Date
-        var response_data: Data
+        var tunnel_response: Data
+        var landing_response: Data
     }
-    private static func fingerprint(_ endpoint: String) throws -> String {
-        SHA256.hash(data: Data(try RelayProvisioningClient.endpointURL(endpoint).absoluteString.utf8)).map { String(format: "%02x", $0) }.joined()
+    private static func fingerprint(_ urls: ProvisioningURLs) -> String {
+        SHA256.hash(data: Data((urls.tunnel_url + "\n" + urls.landing_url).utf8)).map { String(format: "%02x", $0) }.joined()
     }
     static func cacheURL() throws -> URL {
         let filename = "tunnel-cache.json"
@@ -268,24 +269,36 @@ enum TunnelCacheStore {
         }
         return base.appendingPathComponent("MPTCPDesk", isDirectory: true).appendingPathComponent(filename)
     }
-    static func save(_ response: Data, endpoint: String, fetchedAt: Date) throws {
+    static func save(_ response: ProvisioningResponse, urls: ProvisioningURLs, fetchedAt: Date) throws {
         let url = try cacheURL(), directory = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        let record = Record(endpoint_fingerprint: try fingerprint(endpoint), fetched_at: fetchedAt, response_data: response)
+        let record = Record(endpoint_fingerprint: fingerprint(urls), fetched_at: fetchedAt, tunnel_response: response.tunnel, landing_response: response.landing)
         try JSONEncoder().encode(record).write(to: url, options: .atomic)
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
     }
-    static func load(endpoint: String) throws -> (config: TunnelConfig, fetchedAt: Date)? {
+    static func load(_ urls: ProvisioningURLs) throws -> (config: TunnelConfig, fetchedAt: Date)? {
         let url = try cacheURL()
         guard FileManager.default.fileExists(atPath: url.path) else { return nil }
         let record = try JSONDecoder().decode(Record.self, from: Data(contentsOf: url))
-        guard record.endpoint_fingerprint == (try fingerprint(endpoint)) else { return nil }
-        return (try RelayProvisioningClient.decodeResponse(record.response_data, endpoint: endpoint), record.fetched_at)
+        guard record.endpoint_fingerprint == fingerprint(urls) else { return nil }
+        return (try RelayProvisioningClient.decode(ProvisioningResponse(tunnel: record.tunnel_response, landing: record.landing_response), urls: urls), record.fetched_at)
     }
     static func delete() throws {
         let url = try cacheURL()
         if FileManager.default.fileExists(atPath: url.path) { try FileManager.default.removeItem(at: url) }
     }
+}
+
+// The two addresses a device synchronises from: Relays and key from one, the
+// landings from the other.
+struct ProvisioningURLs: Codable, Equatable {
+    var tunnel_url: String
+    var landing_url: String
+}
+
+struct ProvisioningResponse {
+    var tunnel: Data
+    var landing: Data
 }
 
 private final class RelayProvisioningNoRedirectDelegate: NSObject, URLSessionTaskDelegate {
@@ -369,13 +382,50 @@ enum RelayProvisioningClient {
         return url
     }
 
-    static func decodeResponse(_ data: Data, endpoint: String) throws -> TunnelConfig {
-        let url = try endpointURL(endpoint)
-        guard !data.isEmpty, data.count <= maximumResponseBytes else { throw ProfileError("Provisioning API 响应为空或超过 512 KiB") }
-        return try TunnelConfig.parse(try decryptEnvelope(data, url: url))
+    private struct Document: Decodable {
+        var schema_version: Int
+        var kind: String
+        var id: String
+        var name: String?
+        var tunnel: TunnelConfig.Tunnel?
+        var landings: TunnelConfig.Landings?
     }
 
-    static func fetch(endpoint: String) async throws -> (config: TunnelConfig, response: Data) {
+    // Adds which of the two addresses a problem belongs to.
+    private static func labelled<T>(_ label: String, _ work: () throws -> T) throws -> T {
+        do { return try work() } catch { throw ProfileError("\(label)同步地址：\(error.localizedDescription)") }
+    }
+
+    private static func document(_ data: Data, endpoint: String, kind: String) throws -> Document {
+        let url = try endpointURL(endpoint)
+        guard !data.isEmpty, data.count <= maximumResponseBytes else { throw ProfileError("Provisioning API 响应为空或超过 512 KiB") }
+        guard let document = try? JSONDecoder().decode(Document.self, from: try decryptEnvelope(data, url: url)) else { throw ProfileError("配置内容不完整") }
+        guard document.schema_version == 4, document.kind == kind else { throw ProfileError("这个地址提供的不是所需的配置，请检查两个地址是否填反") }
+        return document
+    }
+
+    // Joins the two documents. They must describe the same tunnel, because the
+    // landings are routes of its exit.
+    static func decode(_ response: ProvisioningResponse, urls: ProvisioningURLs) throws -> TunnelConfig {
+        let first = try labelled("隧道") { try document(response.tunnel, endpoint: urls.tunnel_url, kind: "tunnel") }
+        let second = try labelled("落地") { try document(response.landing, endpoint: urls.landing_url, kind: "landings") }
+        guard first.id == second.id else { throw ProfileError("隧道和落地的同步地址不属于同一条隧道") }
+        guard let tunnel = first.tunnel, let landings = second.landings else { throw ProfileError("配置内容不完整") }
+        return TunnelConfig(schema_version: 4, kind: "tunnel", id: first.id, name: first.name, tunnel: tunnel, landings: landings)
+    }
+
+    static func fetch(_ urls: ProvisioningURLs) async throws -> (config: TunnelConfig, response: ProvisioningResponse) {
+        async let tunnel = labelledDownload("隧道", urls.tunnel_url)
+        async let landing = labelledDownload("落地", urls.landing_url)
+        let response = ProvisioningResponse(tunnel: try await tunnel, landing: try await landing)
+        return (try decode(response, urls: urls), response)
+    }
+
+    private static func labelledDownload(_ label: String, _ endpoint: String) async throws -> Data {
+        do { return try await download(endpoint) } catch { throw ProfileError("\(label)同步地址：\(error.localizedDescription)") }
+    }
+
+    private static func download(_ endpoint: String) async throws -> Data {
         let url = try endpointURL(endpoint)
         var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
         request.httpMethod = "GET"
@@ -395,24 +445,20 @@ enum RelayProvisioningClient {
         let (data, response) = try await session.data(for: request)
         guard let http = response as? HTTPURLResponse else { throw ProfileError("Provisioning API 返回的不是 HTTP 响应") }
         guard http.statusCode == 200 else { throw ProfileError("Provisioning API HTTP \(http.statusCode)") }
-        return (try decodeResponse(data, endpoint: endpoint), data)
+        return data
     }
 }
 
-// The provisioning URL contains the high-entropy bearer token in its path and
-// therefore lives in Keychain just like the MPX transport key.
+// The provisioning URLs contain a high-entropy bearer token in their path and
+// therefore live in Keychain just like the MPX transport key.
 enum ProvisioningURLStore {
-    static func save(_ value: String) throws {
-        let cleaned = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        if cleaned.isEmpty { try delete(); return }
-        _ = try RelayProvisioningClient.endpointURL(cleaned)
-        try KeychainBrokerClient.save(Data(cleaned.utf8), slot: .provisioning)
+    static func save(_ urls: ProvisioningURLs) throws {
+        try KeychainBrokerClient.save(try JSONEncoder().encode(urls), slot: .provisioning)
     }
 
-    static func load() throws -> String? {
-        guard let data = try KeychainBrokerClient.load(.provisioning),
-              let value = String(data: data, encoding: .utf8) else { return nil }
-        return value
+    static func load() throws -> ProvisioningURLs? {
+        guard let data = try KeychainBrokerClient.load(.provisioning) else { return nil }
+        return try? JSONDecoder().decode(ProvisioningURLs.self, from: data)
     }
 
     static func delete() throws {

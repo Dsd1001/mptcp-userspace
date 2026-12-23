@@ -42,7 +42,7 @@ build_one() {
     esac
     shasum -a 256 "$out" > "$out.sha256"
     {
-        printf 'Component: mpx-provision\nVersion: %s\nSource-ID: %s\nTarget: linux/%s\nCGO_ENABLED: 0\nAPI: Tunnel schema 4 + Exit schema 1; Profile schema 1 + Bundle schema 2 for 1.x\n' "$VERSION" "$SOURCE_ID" "$arch"
+        printf 'Component: mpx-provision\nVersion: %s\nSource-ID: %s\nTarget: linux/%s\nCGO_ENABLED: 0\nAPI: Tunnel and landing schema 4 + Exit schema 1\n' "$VERSION" "$SOURCE_ID" "$arch"
         "$GO" version
         "$GO" version -m "$out"
     } > "$out.BUILDINFO"

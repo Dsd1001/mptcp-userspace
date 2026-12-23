@@ -123,3 +123,43 @@ func Fetch(ctx context.Context, rawURL string) ([]byte, error) {
 	}
 	return decrypt(data, u)
 }
+
+// FetchTunnel fetches the two documents a client needs and joins them into one
+// configuration. They must describe the same tunnel, because the landings are
+// routes of its exit.
+func FetchTunnel(ctx context.Context, tunnelURL, landingURL string) ([]byte, error) {
+	type document struct {
+		SchemaVersion int             `json:"schema_version"`
+		Kind          string          `json:"kind"`
+		ID            string          `json:"id"`
+		Name          string          `json:"name"`
+		Tunnel        json.RawMessage `json:"tunnel,omitempty"`
+		Landings      json.RawMessage `json:"landings,omitempty"`
+	}
+	get := func(label, kind, rawURL string) (d document, err error) {
+		data, err := Fetch(ctx, rawURL)
+		if err == nil {
+			err = json.Unmarshal(data, &d)
+		}
+		if err == nil && d.Kind != kind {
+			err = errors.New("这个地址提供的不是所需的配置，请检查两个地址是否填反")
+		}
+		if err != nil {
+			err = fmt.Errorf("%s同步地址：%w", label, err)
+		}
+		return d, err
+	}
+	c, err := get("隧道", "tunnel", tunnelURL)
+	if err != nil {
+		return nil, err
+	}
+	l, err := get("落地", "landings", landingURL)
+	if err != nil {
+		return nil, err
+	}
+	if c.ID != l.ID || c.SchemaVersion != l.SchemaVersion {
+		return nil, errors.New("隧道和落地的同步地址不属于同一条隧道")
+	}
+	c.Landings = l.Landings
+	return json.Marshal(c)
+}

@@ -263,14 +263,14 @@ def main() -> None:
                     raise ValueError('Packaged protocol/deployment documentation differs')
             legacy=subprocess.run([str(engine),'validate'],input=json.dumps({'schema_version':3,'mode':'userspace_multipath'}).encode(),capture_output=True)
             if legacy.returncode==0:
-                raise ValueError('1.x Profile was accepted')
+                raise ValueError('a document that is not a tunnel was accepted')
             invalid=subprocess.run([str(engine),'validate'],input=files['macos/tunnel.example.json'],capture_output=True)
             if invalid.returncode==0:
                 raise ValueError('Placeholder transport key accepted')
             profile=json.loads(files['macos/tunnel.example.json']);profile['tunnel']['transport_key']='0a'*32
             run([str(engine),'validate'],input=json.dumps(profile).encode())
             checks.extend(['read-only DMG and strict code signature with BUILDINFO-matched designated requirement','embedded Sparkle framework and pinned public update key',
-                'ARM and x86_64 packaged engine execution','App and engine section-identical rebuilds from frozen source','1.x Profile rejection, tunnel schema4 acceptance, and placeholder rejection',
+                'ARM and x86_64 packaged engine execution','App and engine section-identical rebuilds from frozen source','Foreign document rejection, tunnel schema4 acceptance, and placeholder rejection',
                 'packaged documentation equals frozen source','frozen Keychain Broker hash/signature/universal architecture'])
         finally:
             run(['hdiutil','detach',str(mount)])

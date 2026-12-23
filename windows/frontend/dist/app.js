@@ -60,13 +60,14 @@ function applyState(next) {
   $('startStopBtn').classList.toggle('danger-ghost', active);
   $('startStopBtn').classList.toggle('primary', !active);
   $('startStopBtn').disabled = !active && !tunnel.configured;
-  $('syncBtn').disabled = !tunnel.display_endpoint;
+  $('syncBtn').disabled = !tunnel.display_tunnel_url;
   $('connectionsValue').textContent = Number(ev.connections || 0).toLocaleString();
   $('sentValue').textContent = formatBytes(ev.sent);
   $('receivedValue').textContent = formatBytes(ev.received);
   $('pathsValue').textContent = paths.length ? `${paths.filter(p => p.connected).length} / ${paths.length}` : '—';
   renderEntries(tunnel, ev, next.running);
-  $('managedEndpointLabel').textContent = tunnel.display_endpoint || '尚未配置';
+  $('tunnelURLLabel').textContent = tunnel.display_tunnel_url || '尚未配置';
+  $('landingURLLabel').textContent = tunnel.display_landing_url || '尚未配置';
   $('managedSummary').textContent = tunnel.loaded
     ? `${tunnel.status} · 隧道版本 ${tunnel.tunnel_revision || '—'} · 落地版本 ${tunnel.landing_revision || '—'} · ${tunnel.fetched_at}`
     : tunnel.status || '未配置';
@@ -161,7 +162,7 @@ function bind() {
   $('doctorBtn').addEventListener('click', async()=>{ try { const m=await call('Doctor'); showToast(m||'环境正常'); } catch(e){showToast(String(e),true);} });
 
   $('syncBtn').addEventListener('click',async()=>{try{await runAction(call('SyncProvisioning'),'配置已同步');}catch{}});
-  $('saveProvisioningBtn').addEventListener('click',async()=>{const v=$('provisioningURL').value.trim();if(!v){showToast('请先粘贴同步地址',true);return;}try{await call('SetProvisioningURL',v);$('provisioningURL').value='';await runAction(call('SyncProvisioning'),'配置已同步');}catch(e){showToast(String(e),true);}});
+  $('saveProvisioningBtn').addEventListener('click',async()=>{const t=$('tunnelURL').value.trim(),l=$('landingURL').value.trim();if(!t&&!l){showToast('请先粘贴同步地址',true);return;}try{await call('SetProvisioningURLs',t,l);$('tunnelURL').value='';$('landingURL').value='';await runAction(call('SyncProvisioning'),'配置已同步');}catch(e){showToast(String(e),true);}});
   $('importBtn').addEventListener('click',()=>$('importFile').click());
   $('importFile').addEventListener('change',async e=>{const file=e.target.files[0];e.target.value='';if(!file)return;try{await runAction(call('ImportTunnel',await file.text()),'配置文件已导入');}catch{}});
   $('clearBtn').addEventListener('click',async()=>{try{await runAction(call('ClearTunnel'),'配置已清除');}catch{}});
