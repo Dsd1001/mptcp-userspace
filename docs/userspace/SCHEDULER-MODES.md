@@ -58,6 +58,19 @@ A local Profile can provide `download_mbps` and optional `upload_mbps` per Relay
 
 Capacity hints are scheduling information, not MPX flow-control credit.
 
+### v1.1.8: shared Relays and failing Carriers
+
+The Weighted flight keeps a floor of 70% of the configured rate. A Landing now
+divides that floor by the number of Sessions that sent bulk DATA through the
+same Relay address within the last second. A Session that delivers more than its
+share still gets a flight to match. Clients cannot see each other, so uploads
+keep the full floor.
+
+A Carrier that leaves DATA or a PING unanswered for max(300 ms, 3 x RTT) is
+suspected: new work avoids it and unconfirmed work moves to a responsive
+Carrier. The limit never exceeds max(1 s, 3 x base RTT). The connection stays
+up, and any received Frame clears the suspicion.
+
 ### v1.1.7: one policy at every Stream count
 
 v1.1.6 switched to the older flight and cost-deferral policy at 64 or more
