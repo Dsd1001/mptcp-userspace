@@ -23,6 +23,11 @@ func (s *Session) controlWriterStalled(c *carrier, now time.Time) bool {
 	return now.Sub(time.Unix(0, started)) >= max(100*time.Millisecond, 2*c.minRTT)
 }
 
+// controlAvoidLocked marks a last-resort Carrier for one reliable control.
+func (s *Session) controlAvoidLocked(c *carrier, p *outbound, now time.Time) bool {
+	return s.controlWriterStalled(c, now) || c.suspectLocked(now) || c == p.timedOut
+}
+
 // Control packets do not borrow DATA's pending or carrier-flight budget.
 func (s *Session) dispatchControlsLocked() {
 	now := time.Now()
@@ -33,8 +38,8 @@ func (s *Session) dispatchControlsLocked() {
 			if !c.active || len(c.reliableControl) >= controlCarrierQueue || c.controlOutstanding+p.cost > controlPathBudget {
 				continue
 			}
-			candidateStalled := s.controlWriterStalled(c, now)
-			bestStalled := s.controlWriterStalled(best, now)
+			candidateStalled := s.controlAvoidLocked(c, p, now)
+			bestStalled := best != nil && s.controlAvoidLocked(best, p, now)
 			if best == nil || (bestStalled && !candidateStalled) ||
 				(bestStalled == candidateStalled && (c.controlOutstanding < best.controlOutstanding ||
 					(c.controlOutstanding == best.controlOutstanding && c.id < best.id))) {
@@ -198,6 +203,9 @@ func (s *Session) writeCarrier(c *carrier) {
 					}
 					c.releaseQueued(p)
 					p.attempts++
+					if p.f.kind == kindData {
+						c.expectReplyLocked(p.sentAt)
+					}
 					f = p.f
 					// A distinct, authenticated WINDOW follows OPEN on this
 					// carrier, so it cannot be lost merely by overtaking the
@@ -208,6 +216,11 @@ func (s *Session) writeCarrier(c *carrier) {
 							st.grantCreditLocked(st.rxRead + OpenBootstrapWindow)
 							extra = frame{kind: kindWindow, stream: st.id, offset: st.rxRead, id: st.rxLimit}
 							hasExtra = true
+						}
+						// OPEN_OK may legitimately take long. A PING behind it tells
+						// a slow backend apart from a silent Carrier.
+						if p.sentAt.Sub(c.pingAt) >= 100*time.Millisecond {
+							s.pingLocked(c, p.sentAt)
 						}
 					}
 				}

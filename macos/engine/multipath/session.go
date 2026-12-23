@@ -148,6 +148,11 @@ type carrier struct {
 	// Set only while this Carrier writer is inside writeFrames. Atomic read
 	// avoids taking Session.mu from the Socket I/O goroutine.
 	writeStartedNS atomic.Int64
+	// silentSince is the first unanswered DATA or PING since the last received
+	// Frame. evacuated and evacuatedWrite make each evacuation happen once.
+	silentSince    time.Time
+	evacuated      bool
+	evacuatedWrite int64
 	// Weighted-only DATA flight controller; derived from base RTT and bounded
 	// delivered capacity. This never changes Aggregate's learned budget.
 	weightedAdaptiveBudget int
@@ -876,7 +881,7 @@ func (s *Session) controlLocked(c *carrier, f frame) bool {
 		}
 		// Only generic control may move. A directed ACK stays on the
 		// receiving Carrier for correct MPX delivery/RTT attribution.
-		if s.controlWriterStalled(p, now) {
+		if s.controlWriterStalled(p, now) || p.suspectLocked(now) {
 			tier += 4
 		}
 		rate := max(p.goodput, 65536)
@@ -1082,6 +1087,7 @@ func (s *Session) handleDataFrame(c *carrier, f frame) error {
 		s.mu.Unlock()
 		return net.ErrClosed
 	}
+	c.heardLocked()
 	c.received += uint64(len(f.data))
 	if handled, err := s.peerAttemptLocked(c, f); err != nil {
 		s.mu.Unlock()
@@ -1211,6 +1217,7 @@ func (s *Session) handleFrame(c *carrier, f frame) error {
 	if !c.active || s.closed {
 		return net.ErrClosed
 	}
+	c.heardLocked()
 	if f.kind == kindSessionWindow {
 		return s.receiveSessionCreditLocked(f)
 	}
@@ -1346,7 +1353,7 @@ func (s *Session) accept(st *Stream) bool {
 // than sending the same bytes into the Carrier that just timed out.
 func (s *Session) hasAlternativeLocked(avoid *carrier, restricted bool, now time.Time) bool {
 	for _, c := range s.paths {
-		if c != avoid && c.active && !now.Before(c.penaltyUntil) && c.timeoutStreak == 0 &&
+		if c != avoid && c.active && !now.Before(c.penaltyUntil) && c.timeoutStreak == 0 && !c.suspectLocked(now) &&
 			(!restricted || s.schedulerPathEligibleLocked(c)) {
 			return true
 		}
@@ -1387,8 +1394,9 @@ func (s *Session) aggregatePathLocked(now time.Time, restricted bool) *carrier {
 	if avoid != nil && !s.hasAlternativeLocked(avoid, restricted, now) {
 		avoid = nil
 	}
+	responsive := s.responsiveAlternativeLocked(nil, now)
 	for _, c := range s.paths {
-		if !c.active || c == avoid {
+		if !c.active || c == avoid || (responsive && c.suspectLocked(now)) {
 			continue
 		}
 		activeCount++
@@ -1494,6 +1502,7 @@ func (s *Session) sweepLocked(now time.Time) {
 	s.advertiseSessionCreditLocked(now, false)
 	s.sweepClosingLocked(now)
 	s.sweepSchedulerLocked(now)
+	s.evacuateCarriersLocked(now)
 	for _, p := range s.pending {
 		if (p.f.kind == kindResetStream || p.f.kind == kindStopReceiving || p.f.kind == kindFinalConsumed) && now.Sub(p.created) > 30*time.Second {
 			p.created = now
@@ -1549,9 +1558,7 @@ func (s *Session) sweepLocked(now time.Time) {
 	}
 	for _, c := range s.paths {
 		if c.active && now.Sub(c.pingAt) >= time.Second {
-			c.pingAt = now
-			c.pingID = uint64(now.UnixNano())
-			s.controlLocked(c, frame{kind: kindPing, offset: c.pingID})
+			s.pingLocked(c, now)
 		}
 	}
 	for _, st := range s.streams {

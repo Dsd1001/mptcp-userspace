@@ -87,7 +87,7 @@ func (s *Session) firstDataCarrierLocked(p *outbound, now time.Time) *carrier {
 	bestScore := 1e30
 	for _, c := range s.paths {
 		if !c.active || c.configuredRateBPS <= 0 || now.Before(c.penaltyUntil) ||
-			s.controlWriterStalled(c, now) || c.priorityDATA == nil ||
+			s.controlWriterStalled(c, now) || c.suspectLocked(now) || c.priorityDATA == nil ||
 			len(c.priorityDATA) >= cap(c.priorityDATA) {
 			continue
 		}
