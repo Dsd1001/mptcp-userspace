@@ -1,11 +1,12 @@
-# MPTCP Userspace 文档 — v2.0.0
+# MPTCP Userspace 文档 — v2.0.1
 
-本目录面向当前 **MPTCP Userspace v2.0.0 / MPX/4 Protocol Version 4 Stable**。
+本目录面向当前 **MPTCP Userspace v2.0.1 / MPX/4 Protocol Version 4 Stable**。
 
-## 2.0.0
+## 2.0
 
 - [共享隧道：设计与配置](userspace/TUNNEL-2.0.0.zh-CN.md)
-- [更新说明](userspace/RELEASE-2.0.0.zh-CN.md)
+- [2.0.1 更新说明](userspace/RELEASE-2.0.1.zh-CN.md)
+- [2.0.0 更新说明](userspace/RELEASE-2.0.0.zh-CN.md)
 
 ## 推荐阅读顺序
 
@@ -32,14 +33,14 @@
 
 ## 历史文档
 
-下列文档只用于实现考古，不再代表 v2.0.0 当前行为：
+下列文档只用于实现考古，不再代表 v2.0.1 当前行为：
 
 - `CREDIT-ADMISSION-0.7.1.md`
 - `MPX3-CREDIT.md`
 - `REV2-SHARED-CREDIT.md`
 - `RELEASE-0.10.1.zh-CN.md`、`RELEASE.zh-CN.md`
 
-历史文档与当前源码/当前文档冲突时，以 v2.0.0 源码与本索引中的当前文档为准。
+历史文档与当前源码/当前文档冲突时，以 v2.0.1 源码与本索引中的当前文档为准。
 
 ## 生产网络基线
 

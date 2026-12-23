@@ -1,5 +1,7 @@
 # 网络与拥塞控制调优：Landing CUBIC / Relay BBR
 
+> 2.0.1 起，隧道 Landing 会自动为隧道连接使用 CUBIC，不受系统默认影响。运行 2.0 的出口和各个落地，系统默认建议改为 BBR，见 [拥塞控制](../userspace/TUNNEL-2.0.0.zh-CN.md#拥塞控制)。下文写于 1.1.1，只适用于 1.x。
+
 本文给出 MPTCP Userspace v1.1.1 推荐的 Linux TCP 生产基线。
 
 ## 推荐基线

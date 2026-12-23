@@ -66,6 +66,23 @@ Provision 停机不影响转发。出口和设备都保存上次成功的配置�
 2. 部署隧道 Landing，写入出口同步地址；Relay 把端口转发到它。
 3. 设备安装 2.0，填写两个同步地址，或在「设备管理」里配对后分配隧道。其它落地只需开放服务端口给隧道出口。
 
+### 拥塞控制
+
+| 连接 | 由谁发送 | 算法 |
+|---|---|---|
+| 隧道，出口到 Relay | 隧道 Landing | `cubic`，程序自动设置 |
+| 上传，出口到落地 | 隧道 Landing | `bbr`，程序自动设置 |
+| 下载，落地到出口 | 落地机器 | `bbr`，**需要在落地机器上设置** |
+
+每个下载在“落地到出口”这一段只有一条 TCP 连接。落地使用 `cubic` 时，丢一个包就可能让单线程下载明显变慢。
+把出口和所有落地的系统默认设为 `bbr` 即可，隧道不受影响：
+
+    echo tcp_bbr > /etc/modules-load.d/bbr.conf && modprobe tcp_bbr
+    echo 'net.ipv4.tcp_congestion_control = bbr' > /etc/sysctl.d/99-bbr.conf && sysctl -p /etc/sysctl.d/99-bbr.conf
+
+出口还要允许程序选用 `cubic`：`net.ipv4.tcp_allowed_congestion_control` 要包含 `reno cubic bbr`。
+Debian 13 不再读取 `/etc/sysctl.conf`，请写在 `/etc/sysctl.d/`。
+
 2.0 可以和 1.x 部署在同一台机器上，使用不同的端口和数据目录，互不影响。
 
 ## 本地模拟

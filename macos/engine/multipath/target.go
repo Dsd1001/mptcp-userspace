@@ -169,6 +169,7 @@ func (t *target) dialAny(ctx context.Context, addrs []string) (net.Conn, error) 
 		c, err := PlainDial(each, a)
 		cancel()
 		if err == nil {
+			useBBR(c)
 			if i > 0 {
 				t.prefer(a)
 			}

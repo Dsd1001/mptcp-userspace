@@ -2,12 +2,12 @@
 
 MPTCP Userspace 是一套运行在 macOS / Linux 上的**应用层多路径传输系统**。它把多条普通 TCP 连接组织成一个经过认证的 **MPX/4 Protocol Version 4 Stable** Session，在 Session 内承载多个应用 Stream，并在路径变慢、丢包或断开时支持跨 Carrier 重传与 reinjection。
 
-当前正式版：**v2.0.0**
+当前正式版：**v2.0.1**
 协议源：**MPX/4 `protocol-v4.0.0`**（`44f587fd279ed2238b070dd68114c76822353f4d`）
 
 它**不是内核 MPTCP**，也**不是 QUIC**。Relay 只负责透明转发 Carrier 字节，不需要 MPX Transport Key；认证、加密、Stream 状态、Flow Control、Scheduler 与可靠数据重注入都发生在 Client 与 Landing 两个 MPX 端点之间。
 
-[English](README.md) · [文档索引](docs/README.zh-CN.md) · [v2.0.0 Release](https://github.com/Dsd1001/mptcp-userspace/releases/tag/v2.0.0) · [MPX/4 协议仓库](https://github.com/Dsd1001/MPX-4)
+[English](README.md) · [文档索引](docs/README.zh-CN.md) · [v2.0.1 Release](https://github.com/Dsd1001/mptcp-userspace/releases/tag/v2.0.1) · [MPX/4 协议仓库](https://github.com/Dsd1001/MPX-4)
 
 ## 推荐生产拓扑
 
@@ -44,14 +44,14 @@ MPTCP Desk / Linux Client（每个落地一个本地端口）
 | **Landing** | MPX/4 Server 端点，终止 Carrier Session，作为隧道出口把 Stream 转发到各个落地。 |
 | **Provisioning** | 可选的 HTTPS 配置和远程管理服务，管理隧道、落地与设备。 |
 
-## v2.0.0 的核心变化
+## v2.0 的核心变化
 
 - **共享隧道**：一台设备只建一个 Session，由隧道出口转发到所有落地，不再每个落地各建一套连接。
 - **分开下发**：Provisioning 分别下发隧道和落地，落地支持域名。
 - **本地落地**：设备可以自己添加落地，只保存在本机。
 - **与 1.x 不兼容**：客户端、Landing、Provisioning 要一起使用 2.0。
 
-完整内容见 [v2.0.0 更新说明](docs/userspace/RELEASE-2.0.0.zh-CN.md)，设计见 [共享隧道](docs/userspace/TUNNEL-2.0.0.zh-CN.md)。
+2.0.1 改善了单线程速度，见 [v2.0.1 更新说明](docs/userspace/RELEASE-2.0.1.zh-CN.md)；2.0 的完整内容见 [v2.0.0 更新说明](docs/userspace/RELEASE-2.0.0.zh-CN.md)，设计见 [共享隧道](docs/userspace/TUNNEL-2.0.0.zh-CN.md)。
 
 ## 实现边界
 
@@ -82,7 +82,7 @@ UDP 使用 **UoT**：UDP payload 放入同一条认证隧道，落地的 TCP 和
 
 ## 快速开始
 
-1. 下载 v2.0.0 Release，并校验 `MPTCP-Userspace-2.0.0-SHA256SUMS`。
+1. 下载 v2.0.1 Release，并校验 `MPTCP-Userspace-2.0.1-SHA256SUMS`。
 2. 部署 Provisioning，创建隧道，填写 Relay，再添加落地。
 3. 部署隧道 Landing，填写出口同步地址，并**设置为 CUBIC**。
 4. 配置各 Relay 转发到隧道 Landing，并**设置为 BBR**。
@@ -104,6 +104,7 @@ UDP 使用 **UoT**：UDP payload 放入同一条认证隧道，落地的 TCP 和
 - [Scheduler 模式](docs/userspace/SCHEDULER-MODES.md)
 - [Linux Client](docs/userspace/LINUX-CLIENT.md)
 - [Provisioning](docs/userspace/PROVISIONING.md)
+- [v2.0.1 更新说明](docs/userspace/RELEASE-2.0.1.zh-CN.md)
 - [v2.0.0 更新说明](docs/userspace/RELEASE-2.0.0.zh-CN.md)
 
 旧的 MPX/3、0.7.x 和 pre-Stable 文档只保留用于实现考古，不再作为当前部署指南。

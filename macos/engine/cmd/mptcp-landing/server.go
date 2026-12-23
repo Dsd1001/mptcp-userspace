@@ -140,6 +140,7 @@ func (l *landing) apply(ctx context.Context, key string, routes []Route) error {
 		srv.Close()
 		return err
 	}
+	multipath.UseCubic(listener)
 	l.srv, l.listener, l.key, l.labels, l.stopped = srv, listener, key, labels, make(chan error, 1)
 	go func(stopped chan error) { stopped <- srv.Serve(listener) }(l.stopped)
 	mode, _ := multipath.ParseSchedulerMode(l.c.SchedulerMode)

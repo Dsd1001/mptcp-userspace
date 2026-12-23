@@ -1,5 +1,7 @@
 # Network tuning — Landing CUBIC / Relay BBR
 
+> Since 2.0.1 the tunnel Landing selects CUBIC for tunnel connections itself, whatever the system default is. With 2.0, make BBR the system default on the tunnel exit and on every landing. The text below was written for 1.1.1 and applies to 1.x only.
+
 This guide defines the recommended Linux TCP baseline for MPTCP Userspace v1.1.1.
 
 ## Recommended baseline

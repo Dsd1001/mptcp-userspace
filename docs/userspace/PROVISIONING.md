@@ -1,4 +1,4 @@
-# Provisioning — v2.0.0
+# Provisioning — v2.0.1
 
 Provisioning is the optional control plane. It hands out configuration and manages paired devices. Application traffic does **not** pass through it, and forwarding continues while it is down. The whole design is in [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md).
 

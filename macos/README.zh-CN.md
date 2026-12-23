@@ -1,9 +1,9 @@
-# MPTCP Desk v2.0.0
+# MPTCP Desk v2.0.1
 
 MPTCP Desk 是 MPTCP Userspace 的 macOS GUI Client，当前使用 **MPX/4 Protocol Version 4 Stable**。
 
 ```text
-App Version:       2.0.0
+App Version:       2.0.1
 Protocol Release:  protocol-v4.0.0
 Protocol Source:   44f587fd279ed2238b070dd68114c76822353f4d
 Capability Rev:    8
