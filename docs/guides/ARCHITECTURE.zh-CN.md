@@ -108,7 +108,7 @@ Landing 是所有 Carrier 汇聚点。当前部署基线不建议默认把 Landi
 v1.1.1 固定使用：
 
 - Wire Protocol Version：4；
-- Capability Revision：8；
+- Capability Revision：9（2.0 共享隧道）；
 - Protocol Release：`protocol-v4.0.0`；
 - Protocol source commit：`44f587fd279ed2238b070dd68114c76822353f4d`。
 
