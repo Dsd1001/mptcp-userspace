@@ -34,10 +34,18 @@ func (s *Session) queueAdmissionCeilingLocked(st *Stream) int {
 		return 0
 	}
 	reserve := min(queueAdmissionBootstrapReserve, s.queueAdmissionLimit/4)
-	if st != nil && st.txNext-st.peerConsumed < StreamWindow {
+	young := uint64(StreamWindow)
+	if s.upload.rate > 0 {
+		young = uploadFree
+	}
+	if st != nil && st.txNext-st.peerConsumed < young {
 		return s.queueAdmissionLimit + reserve
 	}
-	return s.queueAdmissionLimit - reserve
+	limit := s.queueAdmissionLimit - reserve
+	if s.upload.rate > 0 {
+		limit = min(limit, uploadQueue)
+	}
+	return limit
 }
 
 func (s *Session) queueAdmissionRoomLocked(st *Stream) int {

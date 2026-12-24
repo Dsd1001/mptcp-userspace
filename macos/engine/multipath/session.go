@@ -238,6 +238,7 @@ type Session struct {
 	pendingBytes, bufferedBytes                      int
 	receiveAllocated                                 int
 	sent, received, retransmits, windowWaits         uint64
+	upload                                           uploadLimit
 	resendCredit                                     int // bytes a stuck Carrier may still have sent again; see suspect.go
 	reorderPeak                                      int
 	noPathsSince                                     time.Time

@@ -797,6 +797,7 @@ func (s *Session) dispatchLocked(now time.Time) {
 				s.recordSelectedPathLocked(c)
 			}
 			s.schedulerAllocatedLocked(c, p, now)
+			s.upload.charge(p.cost)
 			if advanceFair {
 				s.dispatchSequence++
 			}
@@ -825,6 +826,9 @@ func (s *Session) dispatchLocked(now time.Time) {
 				return
 			}
 			continue
+		}
+		if !s.upload.open(now) {
+			return // the next tick continues
 		}
 		e := s.readyStreams.Front()
 		rq, _ := e.Value.(*dataReadyQueue)

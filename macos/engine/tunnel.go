@@ -100,6 +100,10 @@ const (
 	connectionIdle  = 15 * time.Minute
 	tunnelRetryBase = 250 * time.Millisecond
 	tunnelRetryMax  = 10 * time.Second
+
+	// A home uplink is shared by all lines and is often policed. Staying below
+	// it keeps every line moving; downloads are not affected.
+	uploadLimitMbps = 50
 )
 
 func (t *tunnel) setSession(s *multipath.Session) {
@@ -251,6 +255,7 @@ func (t *tunnel) maintain(ctx context.Context) {
 		capacities, _ := c.capacities()
 		s, err := multipath.DialTunnel(round, addresses, c.TransportKey, mode, capacities)
 		if err == nil {
+			s.LimitUpload(uploadLimitMbps)
 			t.hold(round, s)
 			err = s.Err()
 		}

@@ -29,6 +29,29 @@ type tbRelay struct {
 	next  [2]time.Time
 }
 
+// tbUplink is one limit for the upload of all lines together (TB_UPLINK, in
+// Mbps), like the uplink of a home connection.
+var tbUplink struct {
+	mu   sync.Mutex
+	next time.Time
+}
+
+func tbUplinkWait(n int) {
+	mbps, _ := strconv.Atoi(os.Getenv("TB_UPLINK"))
+	if mbps <= 0 {
+		return
+	}
+	u := &tbUplink
+	u.mu.Lock()
+	if now := time.Now(); now.Sub(u.next) > 5*time.Millisecond {
+		u.next = now
+	}
+	u.next = u.next.Add(time.Duration(float64(n) * 8000 / float64(mbps)))
+	next := u.next
+	u.mu.Unlock()
+	time.Sleep(time.Until(next))
+}
+
 func (r *tbRelay) pipe(dst, src net.Conn, delay time.Duration, dir int) {
 	type chunk struct {
 		b  []byte
@@ -69,7 +92,9 @@ func (r *tbRelay) pipe(dst, src net.Conn, delay time.Duration, dir int) {
 		next := r.next[dir]
 		r.mu.Unlock()
 		time.Sleep(time.Until(next))
-		if dir == 0 {
+		if dir == 1 {
+			tbUplinkWait(len(c.b))
+		} else {
 			for d := time.Until(time.Unix(0, r.stuck.Load())); d > 0; d = time.Until(time.Unix(0, r.stuck.Load())) {
 				time.Sleep(d)
 			}
@@ -173,6 +198,9 @@ func TestTunnelComparison(t *testing.T) {
 		defer s.Close()
 		if err = s.WaitPaths(ctx, 8); err != nil {
 			t.Fatal(err)
+		}
+		if v, _ := strconv.ParseFloat(os.Getenv("TB_LIMIT"), 64); v > 0 {
+			s.LimitUpload(v)
 		}
 		sessions = append(sessions, s)
 	}
