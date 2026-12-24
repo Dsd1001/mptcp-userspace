@@ -87,7 +87,7 @@ if (-not $SkipInstaller) {
   if (-not $MakeNSIS) { throw "makensis.exe not found" }
   Push-Location $PSScriptRoot
   try {
-    & $MakeNSIS "/DVERSION=$Version" "installer.nsi"
+    & $MakeNSIS "/INPUTCHARSET" "UTF8" "/DVERSION=$Version" "installer.nsi"
     if ($LASTEXITCODE -ne 0) { throw "NSIS build failed" }
   } finally { Pop-Location }
 }

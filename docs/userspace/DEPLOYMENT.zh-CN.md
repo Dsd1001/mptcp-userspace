@@ -1,8 +1,8 @@
-# MPTCP Userspace v2.0.1 部署、升级与回滚
+# MPTCP Userspace v2.0.2 部署、升级与回滚
 
 > 2.0 使用一条共享隧道，部署顺序见 [TUNNEL-2.0.0.zh-CN.md](TUNNEL-2.0.0.zh-CN.md)，Provision 见 [PROVISIONING.md](PROVISIONING.md)。
 
-本文面向生产环境的 **v2.0.1 / MPX/4 Protocol Version 4 Stable**。
+本文面向生产环境的 **v2.0.2 / MPX/4 Protocol Version 4 Stable**。
 
 ## 1. 生产基线
 
@@ -19,17 +19,17 @@
 
 ## 2. 发布文件与校验
 
-v2.0.1 常用资产：
+v2.0.2 常用资产：
 
 ```text
-MPTCP-Desk-2.0.1-universal.dmg
+MPTCP-Desk-2.0.2-universal.dmg
 mptcp-client-linux-amd64
 mptcp-client-linux-arm64
 mptcp-landing
 mptcp-landing-linux-arm64
 mpx-provision
 mpx-provision-linux-arm64
-MPTCP-Userspace-2.0.1-SHA256SUMS
+MPTCP-Userspace-2.0.2-SHA256SUMS
 PROVENANCE.json
 TESTS.json
 RUNTIME.json
@@ -159,7 +159,7 @@ MPTCP Desk 支持：
 
 ### 6.1 Keychain Broker
 
-2.0.1 继续复用冻结的 `MPTCPKeychainBroker` v1。Broker 与主 App 本体分离，更新主 App 不应重新生成或替换 Broker 身份。
+2.0.2 继续复用冻结的 `MPTCPKeychainBroker` v1。Broker 与主 App 本体分离，更新主 App 不应重新生成或替换 Broker 身份。
 
 ## 7. Linux Client
 
@@ -225,7 +225,7 @@ Relay qdisc -> fq (recommended)
 
 ## 12. 性能变更原则
 
-2.0.1 发布时没有重新做物理 WAN throughput promotion。因此生产调优应采用单变量 A/B：
+2.0.2 发布时没有重新做物理 WAN throughput promotion。因此生产调优应采用单变量 A/B：
 
 1. 先固定 Landing=CUBIC、Relay=BBR；
 2. 再测业务；

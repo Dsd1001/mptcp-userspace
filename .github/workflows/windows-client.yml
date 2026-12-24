@@ -78,6 +78,26 @@ jobs:
           & (Join-Path $installDir "mptcp-engine.exe") version
           if ($LASTEXITCODE -ne 0) { throw "Installed engine version command failed" }
 
+      - name: Install over an engine that is still running
+        shell: powershell
+        run: |
+          $version = (Get-Content ./macos/VERSION -Raw).Trim()
+          $installer = (Resolve-Path "./windows/build/bin/MPTCP-Desk-$version-Windows-Setup.exe").Path
+          $engine = Join-Path $env:LOCALAPPDATA "Programs\MPTCP Desk\mptcp-engine.exe"
+          # Stand in for an older engine: same program, different bytes.
+          Add-Content -Path $engine -Value "old" -Encoding ASCII
+          $start = New-Object System.Diagnostics.ProcessStartInfo $engine, "run"
+          $start.UseShellExecute = $false
+          $start.RedirectStandardInput = $true
+          $old = [System.Diagnostics.Process]::Start($start)
+          Start-Sleep -Seconds 2
+          if ($old.HasExited) { throw "The old engine did not keep running" }
+          $install = Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "Installer failed: exit code $($install.ExitCode)" }
+          if (-not $old.WaitForExit(1000)) { throw "The old engine is still running" }
+          $want = (Get-FileHash ./windows/build/bin/mptcp-engine.exe).Hash
+          if ((Get-FileHash $engine).Hash -ne $want) { throw "The old engine was not replaced" }
+
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
         with:

@@ -183,6 +183,7 @@ func (a *App) startEngine(recovery bool, attempt int) error {
 		return err
 	}
 
+	tieErr := tieEngineToDesk(cmd)
 	done := make(chan struct{})
 	a.mu.Lock()
 	a.engineInput = stdin
@@ -198,6 +199,9 @@ func (a *App) startEngine(recovery bool, attempt int) error {
 	a.state.DesiredRunning = true
 	_ = saveSettings(a.settings)
 	a.appendLogLocked(fmt.Sprintf("Windows Userspace Engine 已启动 · PID %d", a.enginePID))
+	if tieErr != nil {
+		a.appendLogLocked("Engine 未能绑定到界面进程：" + tieErr.Error())
+	}
 	a.mu.Unlock()
 	a.emitState()
 

@@ -1,11 +1,11 @@
-# Quick Start — MPTCP Userspace v2.0.1
+# Quick Start — MPTCP Userspace v2.0.2
 
 ```text
 device - several Relays - tunnel Landing (exit) -+- service on the exit
                                                  +- other landings
 ```
 
-Use 2.0 clients, Landing and Provisioning together; they do not work with 1.x. Download the v2.0.1 release and verify the SHA256 first.
+Use 2.0 clients, Landing and Provisioning together; they do not work with 1.x. Download the v2.0.2 release and verify the SHA256 first.
 
 ## 1. Provisioning
 

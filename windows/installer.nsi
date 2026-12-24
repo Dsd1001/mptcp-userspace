@@ -1,5 +1,6 @@
 Unicode true
 !include "MUI2.nsh"
+!include "LogicLib.nsh"
 
 !ifndef VERSION
 !define VERSION "dev"
@@ -19,6 +20,9 @@ RequestExecutionLevel user
 ShowInstDetails nevershow
 ShowUninstDetails nevershow
 SetCompressor /SOLID lzma
+; The Desk only runs with the engine it was built with. Never offer "Ignore",
+; which would keep an old engine next to a new Desk.
+AllowSkipFiles off
 
 !define MUI_ABORTWARNING
 !define MUI_ICON "${NSISDIR}\Contrib\Graphics\Icons\modern-install.ico"
@@ -32,15 +36,60 @@ SetCompressor /SOLID lzma
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
 
+LangString STILL_RUNNING ${LANG_SIMPCHINESE} "MPTCP Desk 仍在运行，无法更新文件。$\r$\n请在托盘图标中退出 MPTCP Desk，然后点击“重试”。"
+LangString STILL_RUNNING ${LANG_ENGLISH} "MPTCP Desk is still running and its files cannot be updated.$\r$\nQuit it from the tray icon, then choose Retry."
+
+; Sets $3 to 1 when an existing file cannot be written.
+!macro CHECK_WRITABLE FILE
+  ${If} ${FileExists} "$INSTDIR\${FILE}"
+    ClearErrors
+    FileOpen $2 "$INSTDIR\${FILE}" a
+    ${If} ${Errors}
+      StrCpy $3 1
+    ${Else}
+      FileClose $2
+    ${EndIf}
+  ${EndIf}
+!macroend
+
+; Stop the Desk before the engine, or the Desk would start the engine again.
+; Go on only when Windows has released both files.
+!macro CLOSE_RUNNING_APP UN
+Function ${UN}CloseRunningApp
+  ${Do}
+    StrCpy $4 0
+    ${Do}
+      nsExec::ExecToStack 'taskkill /IM "${PRODUCT_EXE}" /F'
+      Pop $0
+      Pop $1
+      nsExec::ExecToStack 'taskkill /IM "${ENGINE_EXE}" /F'
+      Pop $0
+      Pop $1
+      StrCpy $3 0
+      !insertmacro CHECK_WRITABLE "${PRODUCT_EXE}"
+      !insertmacro CHECK_WRITABLE "${ENGINE_EXE}"
+      ${If} $3 = 0
+        ClearErrors
+        Return
+      ${EndIf}
+      Sleep 500
+      IntOp $4 $4 + 1
+    ${LoopUntil} $4 >= 20
+    ${If} ${Cmd} `MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "$(STILL_RUNNING)" /SD IDCANCEL IDCANCEL`
+      SetErrorLevel 2
+      Abort
+    ${EndIf}
+  ${Loop}
+FunctionEnd
+!macroend
+!insertmacro CLOSE_RUNNING_APP ""
+!insertmacro CLOSE_RUNNING_APP "un."
+
 Section "MPTCP Desk" SEC_MAIN
   SetShellVarContext current
   SetOutPath "$INSTDIR"
 
-  ; A normal in-app update asks the old app to stop first. This is only a
-  ; defensive fallback for manual installer launches.
-  nsExec::ExecToStack 'taskkill /IM "${PRODUCT_EXE}" /F'
-  Pop $0
-  Pop $1
+  Call CloseRunningApp
 
   File "build\bin\${PRODUCT_EXE}"
   File "build\bin\${ENGINE_EXE}"
@@ -64,9 +113,7 @@ SectionEnd
 
 Section "Uninstall"
   SetShellVarContext current
-  nsExec::ExecToStack 'taskkill /IM "${PRODUCT_EXE}" /F'
-  Pop $0
-  Pop $1
+  Call un.CloseRunningApp
 
   Delete "$INSTDIR\${PRODUCT_EXE}"
   Delete "$INSTDIR\${ENGINE_EXE}"
