@@ -539,9 +539,11 @@ func (st *Stream) Write(p []byte) (int, error) {
 			if st.txNext > ^uint64(0)-uint64(n) || s.credit.txCommitted > ^uint64(0)-uint64(n)-SessionCreditLimit {
 				return total, ErrProtocol
 			}
-			data := append([]byte(nil), p[:n]...)
-			if s.queueLocked(frame{kind: kindData, stream: st.id, offset: st.txNext, data: data}) == nil {
-				return total, &ResourceLimitError{s.resources.LastReason}
+			if !s.mergeLocked(st, p[:n]) {
+				data := append([]byte(nil), p[:n]...)
+				if s.queueLocked(frame{kind: kindData, stream: st.id, offset: st.txNext, data: data}) == nil {
+					return total, &ResourceLimitError{s.resources.LastReason}
+				}
 			}
 			st.commitSendCreditLocked(n)
 			st.lastActivity = time.Now()
