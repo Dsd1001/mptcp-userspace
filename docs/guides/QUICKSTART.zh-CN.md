@@ -1,11 +1,11 @@
-# 快速开始 — MPTCP Userspace v2.0.2
+# 快速开始 — MPTCP Userspace v2.0.3
 
 ```text
 设备 ─ 多台 Relay ─ 隧道 Landing（出口）─┬─ 出口本机服务
                                        └─ 其他落地
 ```
 
-客户端、Landing、Provisioning 都要用 2.0，不能与 1.x 混用。先下载 v2.0.2 Release 并核对 SHA256。
+客户端、Landing、Provisioning 都要用 2.0，不能与 1.x 混用。先下载 v2.0.3 Release 并核对 SHA256。
 
 ## 1. 部署 Provisioning
 

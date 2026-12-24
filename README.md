@@ -2,12 +2,12 @@
 
 MPTCP Userspace is an application-layer multipath transport for macOS and Linux. It combines multiple ordinary TCP Carrier connections into one authenticated **MPX/4 Protocol Version 4 Stable** Session, multiplexes many application Streams over those Carriers, and can retransmit or reinject reliable data when a path slows down or disappears.
 
-Current release: **v2.0.2**
+Current release: **v2.0.3**
 Protocol source: **MPX/4 `protocol-v4.0.0`** (`44f587fd279ed2238b070dd68114c76822353f4d`)
 
 It is **not kernel MPTCP** and it is **not QUIC**. Relay nodes forward opaque Carrier bytes and do not need the MPX Transport Key. MPX authentication, encryption, Stream state, flow control, scheduling and reinjection are end-to-end between the Client and Landing.
 
-[中文说明](README.zh-CN.md) · [Documentation](docs/README.md) · [Latest release](https://github.com/Dsd1001/mptcp-userspace/releases/tag/v2.0.2) · [MPX/4 specification](https://github.com/Dsd1001/MPX-4)
+[中文说明](README.zh-CN.md) · [Documentation](docs/README.md) · [Latest release](https://github.com/Dsd1001/mptcp-userspace/releases/tag/v2.0.3) · [MPX/4 specification](https://github.com/Dsd1001/MPX-4)
 
 ## Recommended production topology
 
@@ -49,7 +49,7 @@ Do not blindly apply the same congestion controller to every host. See [Network 
 - **Local landings** that exist only on one device.
 - **Not compatible with 1.x**: use 2.0 clients, Landing and Provisioning together.
 
-2.0.1 improves single-connection speed; 2.0.2 fixes the Windows installer. See the [v2.0.2](docs/userspace/RELEASE-2.0.2.md), [v2.0.1](docs/userspace/RELEASE-2.0.1.md) and [v2.0.0 release notes](docs/userspace/RELEASE-2.0.0.md) and the [design (Chinese)](docs/userspace/TUNNEL-2.0.0.zh-CN.md).
+2.0.1 improves single-connection speed; 2.0.2 fixes the Windows installer; 2.0.3 stops uploads from stalling the tunnel. See the [v2.0.3](docs/userspace/RELEASE-2.0.3.md), [v2.0.2](docs/userspace/RELEASE-2.0.2.md), [v2.0.1](docs/userspace/RELEASE-2.0.1.md) and [v2.0.0 release notes](docs/userspace/RELEASE-2.0.0.md) and the [design (Chinese)](docs/userspace/TUNNEL-2.0.0.zh-CN.md).
 
 ## Implementation limits
 
@@ -80,7 +80,7 @@ UDP uses **UoT**: datagrams travel through the same authenticated tunnel, and a 
 
 ## Quick start
 
-1. Download the v2.0.2 artifacts and verify `MPTCP-Userspace-2.0.2-SHA256SUMS`.
+1. Download the v2.0.3 artifacts and verify `MPTCP-Userspace-2.0.3-SHA256SUMS`.
 2. Deploy Provisioning, create a tunnel with its Relays, and add landings.
 3. Deploy the tunnel Landing with the exit URL and set it to **CUBIC**.
 4. Point each Relay at the tunnel Landing and set it to **BBR**.
@@ -102,6 +102,7 @@ Start with:
 - [Scheduler modes](docs/userspace/SCHEDULER-MODES.md)
 - [Linux Client](docs/userspace/LINUX-CLIENT.md)
 - [Provisioning](docs/userspace/PROVISIONING.md)
+- [v2.0.3 release notes](docs/userspace/RELEASE-2.0.3.md)
 - [v2.0.2 release notes](docs/userspace/RELEASE-2.0.2.md)
 - [v2.0.1 release notes](docs/userspace/RELEASE-2.0.1.md)
 - [v2.0.0 release notes](docs/userspace/RELEASE-2.0.0.md)

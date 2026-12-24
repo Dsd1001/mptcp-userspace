@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	Version             = "2.0.2"
+	Version             = "2.0.3"
 	CapabilityRevision  = 9 // shared tunnel with named routes
 	ProtocolRelease     = "protocol-v4.0.0"
 	ProtocolReleaseSHA  = "44f587fd279ed2238b070dd68114c76822353f4d"
