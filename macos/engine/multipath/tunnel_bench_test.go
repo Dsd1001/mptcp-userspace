@@ -20,12 +20,13 @@ import (
 // Opt-in comparison of three direct Sessions with one shared tunnel. TB_BACK
 // lists the real destinations; see docs/userspace/TUNNEL-2.0.0 for the setup.
 type tbRelay struct {
-	l    net.Listener
-	rate atomic.Int64
-	hole atomic.Bool
-	late atomic.Int64
-	mu   sync.Mutex
-	next [2]time.Time
+	l     net.Listener
+	rate  atomic.Int64
+	hole  atomic.Bool
+	late  atomic.Int64
+	stuck atomic.Int64 // no delivery to the client before this time
+	mu    sync.Mutex
+	next  [2]time.Time
 }
 
 func (r *tbRelay) pipe(dst, src net.Conn, delay time.Duration, dir int) {
@@ -68,6 +69,11 @@ func (r *tbRelay) pipe(dst, src net.Conn, delay time.Duration, dir int) {
 		next := r.next[dir]
 		r.mu.Unlock()
 		time.Sleep(time.Until(next))
+		if dir == 0 {
+			for d := time.Until(time.Unix(0, r.stuck.Load())); d > 0; d = time.Until(time.Unix(0, r.stuck.Load())) {
+				time.Sleep(d)
+			}
+		}
 		for r.hole.Load() {
 			time.Sleep(20 * time.Millisecond)
 		}
@@ -231,6 +237,7 @@ func TestTunnelComparison(t *testing.T) {
 	stop := time.Now().Add(time.Duration(seconds) * time.Second)
 	start := time.Now()
 	buckets := make([]atomic.Int64, seconds*5+5)
+	fine := make([]atomic.Int64, seconds*50+100) // 20 ms each
 	perRoute := make([]atomic.Int64, len(back))
 	var errs, finished atomic.Int64
 	var wg sync.WaitGroup
@@ -261,6 +268,9 @@ func TestTunnelComparison(t *testing.T) {
 					n, err = st.Read(b)
 				}
 				perRoute[route].Add(int64(n))
+				if k := int(time.Since(start) / (20 * time.Millisecond)); k < len(fine) {
+					fine[k].Add(int64(n))
+				}
 				if k := int(time.Since(start) / (200 * time.Millisecond)); k < len(buckets) {
 					buckets[k].Add(int64(n))
 				}
@@ -270,6 +280,15 @@ func TestTunnelComparison(t *testing.T) {
 				}
 			}
 			finished.Add(1)
+		}()
+	}
+	// TB_STUCK holds one random line for this time, twice a second, like a TCP
+	// connection waiting for a lost packet.
+	if d, _ := time.ParseDuration(os.Getenv("TB_STUCK")); d > 0 {
+		go func() {
+			for time.Sleep(time.Second); time.Now().Before(stop); time.Sleep(500 * time.Millisecond) {
+				relays[rand.Intn(len(relays))].stuck.Store(time.Now().Add(d).UnixNano())
+			}
 		}()
 	}
 	fail := os.Getenv("TB_FAIL")
@@ -311,6 +330,16 @@ func TestTunnelComparison(t *testing.T) {
 		}
 		return v * 8 / 1e6 / (float64(to-from) / 5)
 	}
+	quiet, run, longest := 0, 0, 0
+	for i := 50; i < seconds*50; i++ {
+		if run++; fine[i].Load() > 200e6/8/50 {
+			run = 0
+		} else {
+			quiet++
+		}
+		longest = max(longest, run)
+	}
+	t.Logf("TB quiet=%dms of %ds longest=%dms", 20*quiet, seconds-1, 20*longest)
 	var ramp, routes []string
 	for i := 0; i < 5; i++ {
 		ramp = append(ramp, fmt.Sprintf("%.0f", mbps(i, i+1)))
@@ -331,6 +360,7 @@ func TestTunnelComparison(t *testing.T) {
 	}
 	for _, x := range servers {
 		for _, v := range x.Snapshots() {
+			t.Logf("TB resent=%d", v.Retransmits)
 			if v.FirstDataPriorityFrames > 100 {
 				t.Logf("LANE promoted=%d fallbacks=%d", v.FirstDataPriorityFrames, v.FirstDataFairFallbacks)
 			}

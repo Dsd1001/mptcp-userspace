@@ -29,7 +29,72 @@ func (c *carrier) heardLocked() {
 }
 
 func (c *carrier) suspectLocked(now time.Time) bool {
-	return c != nil && !c.silentSince.IsZero() && now.Sub(c.silentSince) > c.silenceLimit()
+	return c != nil && (c.overtaken || !c.silentSince.IsZero() && now.Sub(c.silentSince) > c.silenceLimit())
+}
+
+// One lost packet can hold a TCP connection for a few hundred ms. Everything
+// behind it on that line waits, and so does every Stream that has a piece
+// there, although the other lines keep delivering. Load makes confirmations
+// late, but they keep arriving every few ms on a busy line; only a stuck line
+// stops confirming. So the time since the last confirmation tells the two
+// apart, where the round trip time cannot.
+const (
+	overtakenSilence = 45 * time.Millisecond
+	overtakenRecent  = 25 * time.Millisecond
+
+	// Lines that stop all the time, such as bad Wi-Fi, must not be filled with
+	// second copies: they may take 1/50 of what was delivered.
+	resendShare = 50
+	resendBurst = 4 << 20
+)
+
+// confirmedLocked notes an ACK or PONG. Both follow DATA through the same
+// connection, unlike a WINDOW, which only proves the other direction.
+func (c *carrier) confirmedLocked(now time.Time) {
+	if c != nil {
+		c.confirmedAt = now
+		c.overtaken = false
+	}
+}
+
+// overtakenLocked reports whether c is stuck: it owes confirmations that are
+// overdue, while most other busy Carriers confirmed DATA sent after it.
+func (s *Session) overtakenLocked(c *carrier, now time.Time) bool {
+	if c.outstanding == 0 || c.overtaken || now.Sub(c.confirmedAt) < overtakenSilence {
+		return false
+	}
+	var oldest time.Time
+	for _, p := range s.pending {
+		if p.path == c && p.f.kind == kindData && !p.sentAt.IsZero() && (oldest.IsZero() || p.sentAt.Before(oldest)) {
+			oldest = p.sentAt
+		}
+	}
+	if oldest.IsZero() || now.Sub(oldest) < c.rtt+overtakenSilence/2 {
+		return false
+	}
+	ahead, others := 0, 0
+	for _, o := range s.paths {
+		if o == c || !o.active || o.overtaken || o.outstanding == 0 {
+			continue
+		}
+		others++
+		if now.Sub(o.confirmedAt) <= overtakenRecent && o.confirmedSent.After(oldest) {
+			ahead++
+		}
+	}
+	return ahead > 0 && 2*ahead > others
+}
+
+// evacuateOvertakenLocked sends what waits on a stuck Carrier through the
+// others. The Carrier gets new work again after its next confirmation.
+func (s *Session) evacuateOvertakenLocked(now time.Time) {
+	for _, c := range s.paths {
+		if s.resendCredit > 0 && c.active && s.overtakenLocked(c, now) && s.responsiveAlternativeLocked(c, now) {
+			c.overtaken = true
+			s.resendCredit -= c.outstanding
+			s.evacuateLocked(c, true)
+		}
+	}
 }
 
 func (s *Session) pingLocked(c *carrier, now time.Time) {

@@ -157,6 +157,11 @@ type carrier struct {
 	silentSince    time.Time
 	evacuated      bool
 	evacuatedWrite int64
+	// confirmedAt is the last ACK or PONG received here, confirmedSent the send
+	// time of the newest DATA confirmed here. overtaken is set while this
+	// Carrier is stuck although the others keep delivering; see overtakenLocked.
+	confirmedAt, confirmedSent time.Time
+	overtaken                  bool
 	// Weighted-only DATA flight controller; derived from base RTT and bounded
 	// delivered capacity. This never changes Aggregate's learned budget.
 	weightedAdaptiveBudget int
@@ -233,6 +238,7 @@ type Session struct {
 	pendingBytes, bufferedBytes                      int
 	receiveAllocated                                 int
 	sent, received, retransmits, windowWaits         uint64
+	resendCredit                                     int // bytes a stuck Carrier may still have sent again; see suspect.go
 	reorderPeak                                      int
 	noPathsSince                                     time.Time
 	lastSweep                                        time.Time
@@ -274,7 +280,7 @@ func (s *Session) maxDataPayloadLocked() int {
 
 func newSession(parent context.Context, id sessionID, server bool, onOpen func(*Stream), modes ...SchedulerMode) *Session {
 	ctx, cancel := context.WithCancel(parent)
-	s := &Session{clockStart: time.Now(), ctx: ctx, cancel: cancel, id: id, server: server, changed: make(chan struct{}), kick: make(chan struct{}, 1), done: make(chan struct{}), streams: make(map[uint64]*Stream), ready: make(map[uint64]*dataReadyQueue), pending: make(map[uint64]*outbound), paths: make(map[uint64]*carrier), carrierUsed: make(map[uint64]bool), highestGeneration: make(map[uint64]uint64), nextCandidateGeneration: make(map[uint64]uint64), generationExhausted: make(map[uint64]bool), pathCapacities: make(map[uint64]PathCapacity), settled: make(map[uint64]bool), peerProcessed: make(map[uint64]bool), peerTransmissionFingerprint: make(map[uint64][32]byte), confirmationReplay: make(map[uint64]frame), seen: make(map[uint64]bool), nextStream: 1, noPathsSince: time.Now(), localMaxCarriers: MaxCarriers, onOpen: onOpen}
+	s := &Session{clockStart: time.Now(), ctx: ctx, cancel: cancel, id: id, server: server, changed: make(chan struct{}), kick: make(chan struct{}, 1), done: make(chan struct{}), streams: make(map[uint64]*Stream), ready: make(map[uint64]*dataReadyQueue), pending: make(map[uint64]*outbound), paths: make(map[uint64]*carrier), carrierUsed: make(map[uint64]bool), highestGeneration: make(map[uint64]uint64), nextCandidateGeneration: make(map[uint64]uint64), generationExhausted: make(map[uint64]bool), pathCapacities: make(map[uint64]PathCapacity), settled: make(map[uint64]bool), peerProcessed: make(map[uint64]bool), peerTransmissionFingerprint: make(map[uint64][32]byte), confirmationReplay: make(map[uint64]frame), seen: make(map[uint64]bool), nextStream: 1, noPathsSince: time.Now(), localMaxCarriers: MaxCarriers, onOpen: onOpen, resendCredit: resendBurst / 2}
 	mode := SchedulerAuto
 	if len(modes) > 0 {
 		mode = modes[0]
@@ -1027,6 +1033,7 @@ func (s *Session) removePendingLocked(p *outbound) {
 }
 
 func (s *Session) ackLocked(c *carrier, f frame) error {
+	c.confirmedLocked(time.Now())
 	p := s.pending[f.id]
 	if p == nil {
 		if f.id > s.nextPacket {
@@ -1069,6 +1076,8 @@ func (s *Session) ackLocked(c *carrier, f frame) error {
 	}
 	if p.f.kind == kindData && len(p.f.data) > 0 && p.path == c {
 		now := time.Now()
+		c.confirmedSent = p.sentAt
+		s.resendCredit = min(resendBurst, s.resendCredit+len(p.f.data)/resendShare)
 		c.scheduler.lastProgressAt = now
 		// Any real DATA progress clears transient timeout suspicion. A healthy
 		// Carrier must not carry a startup-burst penalty into the next epoch.
@@ -1268,6 +1277,7 @@ func (s *Session) handleFrame(c *carrier, f frame) error {
 			s.controlLocked(c, frame{kind: kindPong, offset: f.offset})
 		} else if f.offset == c.pingID && !c.pingAt.IsZero() {
 			c.observeRTT(time.Since(c.pingAt))
+			c.confirmedLocked(time.Now())
 		}
 		return nil
 	}
@@ -1650,6 +1660,7 @@ func (s *Session) run() {
 		}
 		expired := !s.noPathsSince.IsZero() && now.Sub(s.noPathsSince) > 30*time.Second
 		s.sweepLocked(now)
+		s.evacuateOvertakenLocked(now)
 		s.dispatchControlsLocked()
 		s.dispatchLocked(now)
 		s.mu.Unlock()
