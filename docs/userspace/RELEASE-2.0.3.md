@@ -21,6 +21,7 @@ On a real path with an uplink of about 60 Mbps, an 8-second upload with small re
 
 - **Faster single downloads.** Data that reaches the exit in small pieces is now merged before it is sent. One affected landing went from about 500 to about 770 Mbps.
 - **Shorter pauses.** When a line stops answering, its data moves to other lines earlier. In a local simulation with 200 ms stalls twice a second, the longest pause fell from 180 to 80 ms.
+- **No more hang in `auto` and `protect` mode.** With every line demoted to backup, each one used to send a single block every few seconds. The best line now keeps sending. `weighted` mode was not affected.
 
 ## Upgrade
 

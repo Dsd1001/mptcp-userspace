@@ -470,9 +470,20 @@ func (s *Session) schedulerPathEligibleLocked(c *carrier) bool {
 	return c.scheduler.role == RoleActive
 }
 
+// hasPreferredPathLocked reports whether Protect has a path to prefer. With
+// every path demoted, probes alone would send one Frame every few seconds.
+func (s *Session) hasPreferredPathLocked() bool {
+	for _, c := range s.paths {
+		if c.active && (c.scheduler.role == RoleActive || c.scheduler.role == RoleLearning) {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Session) pathLocked(now time.Time) *carrier {
 	s.pathSelection.Attempts++
-	if !s.scheduler.restricted {
+	if !s.scheduler.restricted || !s.hasPreferredPathLocked() {
 		return s.recordSelectedPathLocked(s.aggregatePathLocked(now, false))
 	}
 	if s.scheduler.effective == SchedulerProtect {
