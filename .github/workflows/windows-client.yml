@@ -78,25 +78,53 @@ jobs:
           & (Join-Path $installDir "mptcp-engine.exe") version
           if ($LASTEXITCODE -ne 0) { throw "Installed engine version command failed" }
 
-      - name: Install over an engine that is still running
+      - name: Install over and uninstall with a running engine
         shell: powershell
         run: |
           $version = (Get-Content ./macos/VERSION -Raw).Trim()
           $installer = (Resolve-Path "./windows/build/bin/MPTCP-Desk-$version-Windows-Setup.exe").Path
-          $engine = Join-Path $env:LOCALAPPDATA "Programs\MPTCP Desk\mptcp-engine.exe"
-          # Stand in for an older engine: same program, different bytes.
-          Add-Content -Path $engine -Value "old" -Encoding ASCII
-          $start = New-Object System.Diagnostics.ProcessStartInfo $engine, "run"
-          $start.UseShellExecute = $false
-          $start.RedirectStandardInput = $true
-          $old = [System.Diagnostics.Process]::Start($start)
-          Start-Sleep -Seconds 2
-          if ($old.HasExited) { throw "The old engine did not keep running" }
-          $install = Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru
-          if ($install.ExitCode -ne 0) { throw "Installer failed: exit code $($install.ExitCode)" }
+          $dir = Join-Path $env:LOCALAPPDATA "Programs\MPTCP Desk"
+          $engine = Join-Path $dir "mptcp-engine.exe"
+          $gui = Join-Path $dir "MPTCP-Desk-Windows.exe"
+          # Otherwise Windows PowerShell starts the engine's input with a BOM.
+          [Console]::InputEncoding = New-Object System.Text.UTF8Encoding $false
+          function Start-Engine {
+            $start = New-Object System.Diagnostics.ProcessStartInfo $engine, "run"
+            $start.UseShellExecute = $false
+            $start.RedirectStandardInput = $true
+            $process = [System.Diagnostics.Process]::Start($start)
+            Start-Sleep -Seconds 2
+            if ($process.HasExited) { throw "The engine did not keep running" }
+            $process
+          }
+          function Install { (Start-Process -FilePath $installer -ArgumentList "/S" -Wait -PassThru).ExitCode }
+
+          # Stand in for an older version: same programs, different bytes.
+          Add-Content -Path $engine, $gui -Value "old" -Encoding ASCII
+          $oldGui = (Get-FileHash $gui).Hash
+
+          # A file that stays locked must fail the installation and change nothing.
+          $lock = [System.IO.File]::Open($engine, "Open", "Read", "Read")
+          $code = Install
+          $lock.Close()
+          if ($code -eq 0) { throw "The installer reported success although the engine was locked" }
+          if ((Get-FileHash $gui).Hash -ne $oldGui) { throw "The Desk was replaced without its engine" }
+
+          $old = Start-Engine
+          $code = Install
+          if ($code -ne 0) { throw "Installer failed: exit code $code" }
           if (-not $old.WaitForExit(1000)) { throw "The old engine is still running" }
-          $want = (Get-FileHash ./windows/build/bin/mptcp-engine.exe).Hash
-          if ((Get-FileHash $engine).Hash -ne $want) { throw "The old engine was not replaced" }
+          foreach ($file in $engine, $gui) {
+            $want = (Get-FileHash (Join-Path "./windows/build/bin" (Split-Path $file -Leaf))).Hash
+            if ((Get-FileHash $file).Hash -ne $want) { throw "$file was not replaced" }
+          }
+
+          $old = Start-Engine
+          # _?= keeps the uninstaller in place, so that -Wait covers all of it.
+          $code = (Start-Process -FilePath (Join-Path $dir "Uninstall.exe") -ArgumentList "/S _?=$dir" -Wait -PassThru).ExitCode
+          if ($code -ne 0) { throw "Uninstaller failed: exit code $code" }
+          if (-not $old.WaitForExit(1000)) { throw "The engine survived the uninstaller" }
+          if ((Test-Path $engine) -or (Test-Path $gui)) { throw "The uninstaller left program files" }
 
       - name: Upload Windows artifacts
         uses: actions/upload-artifact@v4
